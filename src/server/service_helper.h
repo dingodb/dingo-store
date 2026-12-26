@@ -17,8 +17,10 @@
 
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "butil/compiler_specific.h"
 #include "butil/endpoint.h"
@@ -88,6 +90,12 @@ class ServiceHelper {
 
   static void LatchesAcquire(LatchContext& latch_ctx, bool is_txn);
   static void LatchesRelease(LatchContext& latch_ctx);
+  static butil::Status AcquireLatchesWithInRegionPrimaries(store::RegionPtr region,
+                                                           const pb::common::RegionEpoch& req_epoch,
+                                                           const std::vector<std::string>& base_keys,
+                                                           const std::string& explicit_primary_key,
+                                                           bool expand_existing_locks, int64_t expected_start_ts,
+                                                           std::unique_ptr<LatchContext>& latch_ctx_out);
 
   static void DumpRequest(const std::string& name, const google::protobuf::Message* request);
   static void DumpResponse(const std::string& name, const google::protobuf::Message* response);

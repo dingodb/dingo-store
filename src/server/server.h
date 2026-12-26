@@ -52,6 +52,7 @@ namespace dingodb {
 
 class Server {
   friend class DingoSnapshotReaderTest;
+  friend class TxnOrphanLockBugTest;
 
  public:
   static Server& GetInstance();

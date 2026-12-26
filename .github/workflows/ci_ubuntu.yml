@@ -69,3 +69,16 @@ jobs:
             raise SystemExit("Snapshot reader regression ran no tests")
         print(f"Snapshot reader regression executed {len(executed)} tests")
         PY
+
+    - name: Transaction orphan lock regression
+      run: |
+        ./build/bin/dingodb_unit_test --gtest_filter='TxnOrphanLockBugTest.*' --gtest_output=xml:build/orphan-lock-results.xml
+        python3 - <<'PY'
+        import xml.etree.ElementTree as ET
+        root = ET.parse("build/orphan-lock-results.xml").getroot()
+        executed = [case for case in root.iter("testcase")
+                    if case.get("status") == "run" and case.find("skipped") is None]
+        if not executed:
+            raise SystemExit("Transaction orphan lock regression ran no tests")
+        print(f"Transaction orphan lock regression executed {len(executed)} tests")
+        PY

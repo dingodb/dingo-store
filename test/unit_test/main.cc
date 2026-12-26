@@ -129,6 +129,7 @@ int main(int argc, char* argv[]) {
     default_run_case += ":TxnScanTest.*";
     default_run_case += ":TxnPessimisticLockTest.*";
     default_run_case += ":TxnPreWriteTest.*";
+    default_run_case += ":TxnOrphanLockBugTest.*";
     testing::GTEST_FLAG(filter) = default_run_case;
   }
 

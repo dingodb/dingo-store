@@ -17,18 +17,23 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "bthread/mutex.h"
 #include "butil/compiler_specific.h"
+#include "butil/scoped_lock.h"
 #include "butil/status.h"
 #include "bvar/latency_recorder.h"
 #include "common/constant.h"
@@ -52,6 +57,7 @@
 #include "proto/store.pb.h"
 #include "rocksdb/sst_file_reader.h"
 #include "server/server.h"
+#include "server/service_helper.h"
 #include "vector/codec.h"
 
 namespace dingodb {
@@ -147,12 +153,10 @@ butil::Status TxnReader::GetLockInfo(const std::string &key, pb::store::LockInfo
     return butil::Status::OK();
   }
 
-  auto ret = lock_info.ParseFromString(lock_value);
-  if (!ret) {
-    DINGO_LOG(FATAL) << "[txn]GetLockInfo parse lock info failed, lock_key: " << Helper::StringToHex(key)
-                     << ", lock_value: " << Helper::StringToHex(lock_value);
+  if (!lock_info.ParseFromString(lock_value)) {
+    DINGO_LOG(ERROR) << "[txn]Invalid lock for key: " << Helper::StringToHex(key);
+    return butil::Status(pb::error::Errno::EINTERNAL, "invalid transaction lock");
   }
-
   return butil::Status::OK();
 }
 
@@ -327,6 +331,9 @@ butil::Status TxnReader::GetRollbackInfo(int64_t start_ts, const std::string &ke
     return butil::Status::OK();
   }
 
+  if (!ret.ok()) {
+    return ret;
+  }
   if (write_value.empty()) {
     DINGO_LOG(ERROR) << "find a rollback write line, but write_value is empty, key: " << Helper::StringToHex(key)
                      << ", start_ts: " << start_ts;
@@ -1024,7 +1031,9 @@ class TxnScanLockStreamState : public StreamState {
     iter_options.upper_bound = mvcc::Codec::EncodeKey(range.end_key(), Constant::kLockVer);
 
     auto iter = engine->Reader()->NewIterator(Constant::kTxnLockCF, iter_options);
-    CHECK(iter != nullptr) << "[txn] GetLockInfo NewIterator failed, range: " << Helper::RangeToString(range);
+    if (iter == nullptr) {
+      return nullptr;
+    }
     iter->Seek(iter_options.lower_bound);
     return std::make_shared<TxnScanLockStreamState>(iter);
   }
@@ -1044,21 +1053,21 @@ butil::Status TxnEngineHelper::ScanLockInfo(StreamPtr stream, RawEnginePtr engin
 
   auto stream_state = std::dynamic_pointer_cast<TxnScanLockStreamState>(
       stream->GetOrNewStreamState([&]() -> StreamStatePtr { return TxnScanLockStreamState::New(engine, range); }));
+  if (stream_state == nullptr || stream_state->iter == nullptr) {
+    return butil::Status(pb::error::Errno::EINTERNAL, "cannot create lock iterator");
+  }
   IteratorPtr iter = stream_state->iter;
-  CHECK(iter != nullptr) << fmt::format("[txn][{}] Scan stream_state->iter is nullptr.", stream->StreamId());
 
   auto stop_checker = [&stream](size_t size, size_t bytes) -> bool { return stream->Check(size, bytes); };
   size_t bytes = 0;
   while (iter->Valid()) {
     auto lock_value = iter->Value();
-    CHECK(lock_value.length() > 8) << fmt::format(
-        "[txn][{}] invalid lock_value, key: {} min_lock_ts: {} lock_value is less than 8 bytes: {}.",
-        stream->StreamId(), Helper::StringToHex(iter->Key()), min_lock_ts, Helper::StringToHex(lock_value));
-
     pb::store::LockInfo lock_info;
-    auto ret = lock_info.ParseFromArray(lock_value.data(), lock_value.size());
-    CHECK(ret) << fmt::format("[txn][{}] parse lock info failed, key: {} lock_value(hex): {}.", stream->StreamId(),
-                              Helper::StringToHex(iter->Key()), Helper::StringToHex(lock_value));
+    if (!lock_info.ParseFromArray(lock_value.data(), lock_value.size()) || lock_info.key().empty() ||
+        iter->Key() != mvcc::Codec::EncodeKey(lock_info.key(), Constant::kLockVer)) {
+      DINGO_LOG(ERROR) << "[txn]Invalid lock record: " << Helper::StringToHex(iter->Key());
+      return butil::Status(pb::error::Errno::EINTERNAL, "invalid lock record");
+    }
 
     end_scan_key = lock_info.key();
 
@@ -1103,7 +1112,7 @@ butil::Status TxnEngineHelper::ScanLockInfo(StreamPtr stream, RawEnginePtr engin
     iter->Next();
   }
 
-  return butil::Status::OK();
+  return iter->Status();
 }
 
 bvar::LatencyRecorder g_txn_batch_get_latency("dingo_txn_batch_get");
@@ -2014,6 +2023,25 @@ int64_t TxnEngineHelper::GenFinalMinCommitTs(store::RegionPtr region, pb::store:
   return final_min_commit_ts;
 }
 
+namespace {
+
+// A replayed lock alone cannot prove a first commit after GC. Stage small 2PC
+// Puts like large Puts, then inline them at commit. Older stores also understand
+// this representation and will keep the data as an ordinary non-inline Put.
+void AppendPrewriteLock(pb::store::LockInfo &lock, std::vector<pb::common::KeyValue> &locks,
+                        std::vector<pb::common::KeyValue> &data) {
+  if (lock.lock_type() == pb::store::Op::Put && !lock.short_value().empty()) {
+    auto &pending = data.emplace_back();
+    pending.set_key(mvcc::Codec::EncodeKey(lock.key(), lock.lock_ts()));
+    pending.mutable_value()->swap(*lock.mutable_short_value());
+  }
+  auto &kv = locks.emplace_back();
+  kv.set_key(mvcc::Codec::EncodeKey(lock.key(), Constant::kLockVer));
+  kv.set_value(lock.SerializeAsString());
+}
+
+}  // namespace
+
 butil::Status TxnEngineHelper::GenPrewriteDataAndLock(
     store::RegionPtr region, const pb::store::Mutation &mutation, const pb::store::LockInfo &prev_lock_info,
     const pb::store::WriteInfo &write_info, const std::string &primary_lock, int64_t start_ts, int64_t for_update_ts,
@@ -2080,10 +2108,7 @@ butil::Status TxnEngineHelper::GenPrewriteDataAndLock(
         locks_for_1pc.push_back(
             std::make_tuple(mutation.key(), mutation.value(), lock_info, need_check_pessimistic_lock));
       } else {
-        pb::common::KeyValue kv;
-        kv.set_key(mvcc::Codec::EncodeKey(mutation.key(), Constant::kLockVer));
-        kv.set_value(lock_info.SerializeAsString());
-        kv_puts_lock.push_back(kv);
+        AppendPrewriteLock(lock_info, kv_puts_lock, kv_puts_data);
       }
     }
   } else if (mutation.op() == pb::store::PutIfAbsent) {
@@ -2129,10 +2154,7 @@ butil::Status TxnEngineHelper::GenPrewriteDataAndLock(
           locks_for_1pc.push_back(
               std::make_tuple(mutation.key(), mutation.value(), lock_info, need_check_pessimistic_lock));
         } else {
-          pb::common::KeyValue kv;
-          kv.set_key(mvcc::Codec::EncodeKey(mutation.key(), Constant::kLockVer));
-          kv.set_value(lock_info.SerializeAsString());
-          kv_puts_lock.push_back(kv);
+          AppendPrewriteLock(lock_info, kv_puts_lock, kv_puts_data);
         }
       }
     } else {
@@ -2189,10 +2211,7 @@ butil::Status TxnEngineHelper::GenPrewriteDataAndLock(
           locks_for_1pc.push_back(
               std::make_tuple(mutation.key(), mutation.value(), lock_info, need_check_pessimistic_lock));
         } else {
-          pb::common::KeyValue kv;
-          kv.set_key(mvcc::Codec::EncodeKey(mutation.key(), Constant::kLockVer));
-          kv.set_value(lock_info.SerializeAsString());
-          kv_puts_lock.push_back(kv);
+          AppendPrewriteLock(lock_info, kv_puts_lock, kv_puts_data);
         }
       }
     }
@@ -2246,10 +2265,7 @@ butil::Status TxnEngineHelper::GenPrewriteDataAndLock(
         locks_for_1pc.push_back(
             std::make_tuple(mutation.key(), mutation.value(), lock_info, need_check_pessimistic_lock));
       } else {
-        pb::common::KeyValue kv;
-        kv.set_key(mvcc::Codec::EncodeKey(mutation.key(), Constant::kLockVer));
-        kv.set_value(lock_info.SerializeAsString());
-        kv_puts_lock.push_back(kv);
+        AppendPrewriteLock(lock_info, kv_puts_lock, kv_puts_data);
       }
     }
   } else {
@@ -2262,14 +2278,11 @@ butil::Status TxnEngineHelper::GenPrewriteDataAndLock(
 }
 
 void TxnEngineHelper::FallbackTo1PCLocks(
-    std::vector<pb::common::KeyValue> &kv_puts_lock,
+    std::vector<pb::common::KeyValue> &kv_puts_lock, std::vector<pb::common::KeyValue> &kv_puts_data,
     std::vector<std::tuple<std::string, std::string, pb::store::LockInfo, bool>> &locks_for_1pc) {
-  for (auto const &[key, data_value, lock_info, is_pessimistic_lock] : locks_for_1pc) {
+  for (auto &[key, data_value, lock_info, is_pessimistic_lock] : locks_for_1pc) {
     // pessimistic and optimistic lock all need to record
-    pb::common::KeyValue kv;
-    kv.set_key(mvcc::Codec::EncodeKey(key, Constant::kLockVer));
-    kv.set_value(lock_info.SerializeAsString());
-    kv_puts_lock.push_back(kv);
+    AppendPrewriteLock(lock_info, kv_puts_lock, kv_puts_data);
   }
 }
 
@@ -2485,12 +2498,352 @@ butil::Status TxnEngineHelper::DoPreWrite(std::shared_ptr<Engine> raft_engine, s
   return ret;
 }
 
-butil::Status TxnEngineHelper::Prewrite(
-    RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine, std::shared_ptr<Context> ctx, store::RegionPtr region,
-    const std::vector<pb::store::Mutation> &mutations, const std::string &primary_lock, int64_t start_ts,
-    int64_t lock_ttl, int64_t txn_size, bool try_one_pc, int64_t min_commit_ts, int64_t max_commit_ts,
-    const std::vector<int64_t> &pessimistic_checks, const std::map<int64_t, int64_t> &for_update_ts_checks,
-    const std::map<int64_t, std::string> &lock_extra_datas, const std::vector<std::string> &secondaries) {
+namespace {
+
+// A remote primary has no local key latch to serialize a multi-page resolution.
+// Ordinary operations may overlap. Only the resolver needs exclusive access, from
+// the final validation through the last page. Never wait for an owner here:
+// ordinary RPCs already hold key latches that the resolver may need next.
+class TxnDecisionGuard {
+ public:
+  TxnDecisionGuard(int64_t region_id, int64_t start_ts, std::optional<int64_t> decision = std::nullopt,
+                   bool prewrite_only = false)
+      : shard_(shards_[(region_id ^ start_ts) % shards_.size()]) {
+    const Key key{region_id, start_ts};
+    BAIDU_SCOPED_LOCK(shard_.mutex);
+    auto it = shard_.active.find(key);
+    const bool overlapped = it != shard_.active.end();
+    if (overlapped) {
+      if (it->second.exclusive) {
+        return;
+      }
+      // Both the first user and every later arrival must remember the overlap
+      // even after the other RPC has finished and removed its entry.
+      it->second.overlapped = true;
+    }
+    entry_ = shard_.active.emplace(key, Entry{decision, overlapped, prewrite_only});
+  }
+  TxnDecisionGuard(const TxnDecisionGuard &) = delete;
+  TxnDecisionGuard &operator=(const TxnDecisionGuard &) = delete;
+
+  ~TxnDecisionGuard() {
+    if (Acquired()) {
+      BAIDU_SCOPED_LOCK(shard_.mutex);
+      shard_.active.erase(*entry_);
+    }
+  }
+
+  bool Acquired() const { return entry_.has_value(); }
+
+  butil::Status TryMakeExclusive(bool &revalidate) {
+    BAIDU_SCOPED_LOCK(shard_.mutex);
+    auto self = *entry_;
+    const auto [first, last] = shard_.active.equal_range(self->first);
+    bool busy = false;
+    for (auto it = first; it != last; ++it) {
+      if (it == self) {
+        continue;
+      }
+      // A plain optimistic 2PC prewrite can add locks but cannot finalize them.
+      // Other operations with no known decision may remove locks before a retry.
+      if (!it->second.prewrite_only && it->second.decision != self->second.decision) {
+        return butil::Status(pb::error::EILLEGAL_PARAMTETERS,
+                             "concurrent transaction decision, recheck primary status before resolving");
+      }
+      busy = true;
+    }
+    if (busy) {
+      return Busy();
+    }
+    self->second.exclusive = true;
+    revalidate = self->second.overlapped;
+    return butil::Status::OK();
+  }
+
+  static butil::Status Busy() {
+    return butil::Status(pb::error::EREGION_UNAVAILABLE, "concurrent transaction resolution, retry request");
+  }
+
+ private:
+  using Key = std::pair<int64_t, int64_t>;
+  struct Entry {
+    std::optional<int64_t> decision;  // 0 for rollback, commit_ts for commit, absent if uncertain.
+    bool overlapped;
+    bool prewrite_only;
+    bool exclusive{false};
+  };
+  using Active = std::multimap<Key, Entry>;
+  struct Shard {
+    bthread::Mutex mutex;
+    Active active;
+  };
+  // Only the short bookkeeping operations share a mutex, never reads or Raft writes.
+  static inline std::array<Shard, 64> shards_;
+  Shard &shard_;
+  std::optional<Active::iterator> entry_;
+};
+
+bool IsKeyInRegionRange(const pb::common::Range &range, const std::string &key) {
+  return !key.empty() && !range.end_key().empty() && key >= range.start_key() && key < range.end_key();
+}
+
+int64_t GetTenantGcSafePoint(const store::RegionPtr &region, std::optional<int64_t> &cached) {
+  if (!cached) {
+    auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+    cached = manager->GetGcFlagAndSafePointTs(region->Definition().tenant_id()).second;
+  }
+  return *cached;
+}
+
+std::vector<std::string> DeduplicateKeysPreservingOrder(const std::vector<std::string> &keys) {
+  std::vector<std::string> out;
+  out.reserve(keys.size());
+  std::unordered_set<std::string> seen;
+  seen.reserve(keys.size());
+  for (const auto &key : keys) {
+    if (seen.insert(key).second) {
+      out.push_back(key);
+    }
+  }
+  return out;
+}
+
+butil::Status ReadLockForResolution(TxnReader &reader, const std::string &key, pb::store::LockInfo &lock) {
+  auto status = reader.GetLockInfo(key, lock);
+  if (!status.ok()) {
+    return status;
+  }
+  if (lock.ByteSizeLong() != 0 && (lock.key() != key || lock.lock_ts() <= 0 || lock.primary_lock().empty())) {
+    return butil::Status(pb::error::Errno::EINTERNAL, "invalid lock identity");
+  }
+  return butil::Status::OK();
+}
+
+struct KeyTxnWriteState {
+  int64_t commit_ts{0};
+  bool rolled_back{false};
+  bool has_newer_commit{false};
+};
+
+// A matching lock is not proof that the transaction is pending. Check the
+// exact (key, start_ts), including older committed versions, on one snapshot.
+butil::Status InspectKeyTxnWriteState(const RawEnginePtr &engine, TxnReader &reader, const std::string &key,
+                                      int64_t start_ts, KeyTxnWriteState &state) {
+  pb::store::WriteInfo write;
+  bool committed = false;
+  auto status = reader.CheckCommittedRecord(start_ts, key, write, state.commit_ts, committed);
+  if (!status.ok()) {
+    return status;
+  }
+  status = reader.GetWriteIter()->Status();
+  if (!status.ok()) {
+    return status;
+  }
+  pb::store::WriteInfo rollback;
+  status = reader.GetRollbackInfo(start_ts, key, rollback);
+  if (!status.ok()) {
+    return status;
+  }
+  state.rolled_back = rollback.op() == pb::store::Op::Rollback;
+  if (!committed) {
+    if (start_ts < Constant::kMaxVer) {
+      pb::store::WriteInfo newer_write;
+      int64_t newer_commit_ts = 0;
+      status = reader.GetWriteInfo(start_ts + 1, Constant::kMaxVer, 0, key, /*include_rollback=*/false,
+                                   /*include_delete=*/true, /*include_put=*/true, newer_write, newer_commit_ts);
+      if (!status.ok()) {
+        return status;
+      }
+      status = reader.GetWriteIter()->Status();
+      if (!status.ok()) {
+        return status;
+      }
+      state.has_newer_commit = newer_commit_ts > start_ts;
+    }
+    return butil::Status::OK();
+  }
+
+  if (state.rolled_back || state.commit_ts <= start_ts ||
+      (write.op() != pb::store::Op::Put && write.op() != pb::store::Op::Delete)) {
+    DINGO_LOG(ERROR) << "[txn]Conflicting write records, key: " << Helper::StringToHex(key)
+                     << ", start_ts: " << start_ts << ", commit_ts: " << state.commit_ts;
+    return butil::Status(pb::error::Errno::EINTERNAL, "inconsistent transaction write records");
+  }
+  if (write.op() == pb::store::Op::Put && write.short_value().empty()) {
+    std::string value;
+    status = engine->Reader()->KvGet(Constant::kTxnDataCF, reader.GetSnapshot(), mvcc::Codec::EncodeKey(key, start_ts),
+                                     value);
+    if (!status.ok() && status.error_code() != pb::error::Errno::EKEY_NOT_FOUND) {
+      return status;
+    }
+    if (!status.ok() || value.empty()) {
+      DINGO_LOG(ERROR) << "[txn]Committed Put missing data, key: " << Helper::StringToHex(key)
+                       << ", start_ts: " << start_ts << ", commit_ts: " << state.commit_ts;
+      return butil::Status(pb::error::Errno::EINTERNAL, "missing committed Put data");
+    }
+  }
+  return butil::Status::OK();
+}
+
+butil::Status LoadPendingValue(const RawEngine::ReaderPtr &reader, const SnapshotPtr &snapshot,
+                               const store::RegionPtr &region, const pb::store::LockInfo &lock, int64_t commit_ts,
+                               std::optional<int64_t> &safe_point, std::string &value) {
+  if (lock.lock_type() != pb::store::Op::Put) {
+    return butil::Status::OK();
+  }
+  if (!lock.short_value().empty()) {
+    // Old inline locks have no independent prewrite data. A stale lock may
+    // outlive both the original committed Put and its subsequent tombstone.
+    if (commit_ts <= GetTenantGcSafePoint(region, safe_point)) {
+      return butil::Status(pb::error::EINTERNAL, "cannot verify legacy inline Put below GC safe point");
+    }
+    value = lock.short_value();
+    return butil::Status::OK();
+  }
+  auto status =
+      reader->KvGet(Constant::kTxnDataCF, snapshot, mvcc::Codec::EncodeKey(lock.key(), lock.lock_ts()), value);
+  if (!status.ok() && status.error_code() != pb::error::EKEY_NOT_FOUND) {
+    return status;
+  }
+  if (!status.ok() || value.empty()) {
+    return butil::Status(pb::error::EINTERNAL, "missing prewrite data");
+  }
+  return butil::Status::OK();
+}
+
+// The primary lists async secondaries even after their locks have disappeared.
+// Use the same snapshot and timestamp rules for Commit and commit-style ResolveLock.
+butil::Status ValidateAsyncSecondaries(const RawEnginePtr &engine, TxnReader &reader, const pb::common::Range &range,
+                                       const pb::store::LockInfo &primary, int64_t commit_ts,
+                                       pb::store::TxnResultInfo *commit_result) {
+  if (!primary.use_async_commit() || primary.primary_lock() != primary.key()) {
+    return butil::Status::OK();
+  }
+  const auto start_ts = primary.lock_ts();
+  for (const auto &key : primary.secondaries()) {
+    if (!IsKeyInRegionRange(range, key)) {
+      continue;
+    }
+    KeyTxnWriteState state;
+    auto status = InspectKeyTxnWriteState(engine, reader, key, start_ts, state);
+    if (!status.ok()) {
+      return status;
+    }
+    if (state.rolled_back) {
+      if (commit_result == nullptr) {
+        return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "async secondary already rolled back");
+      }
+      auto *conflict = commit_result->mutable_write_conflict();
+      conflict->set_reason(pb::store::WriteConflict::SelfRolledBack);
+      conflict->set_start_ts(start_ts);
+      conflict->set_conflict_ts(start_ts);
+      conflict->set_key(key);
+      return butil::Status::OK();
+    }
+    if (state.commit_ts > 0) {
+      if (state.commit_ts != commit_ts) {
+        return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "conflicting async secondary commit_ts");
+      }
+      continue;
+    }
+    pb::store::LockInfo lock;
+    status = ReadLockForResolution(reader, key, lock);
+    if (!status.ok()) {
+      return status;
+    }
+    if (lock.lock_ts() == start_ts && lock.min_commit_ts() > commit_ts) {
+      if (commit_result == nullptr) {
+        return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "resolve commit_ts < async secondary min_commit_ts");
+      }
+      auto *expired = commit_result->mutable_commit_ts_expired();
+      expired->set_start_ts(start_ts);
+      expired->set_attempted_commit_ts(commit_ts);
+      expired->set_key(key);
+      expired->set_min_commit_ts(lock.min_commit_ts());
+      return butil::Status::OK();
+    }
+  }
+  return butil::Status::OK();
+}
+
+struct RollbackDecisionTracker {
+  bool saw_committed{false};
+  int64_t committed_ts{0};
+  bool saw_rolled_back{false};
+  bool saw_pending_uncommitted{false};
+  bool saw_possible_gc{false};
+  std::optional<int64_t> safe_point;
+};
+
+// Reject mixing committed keys with rolled-back or genuinely pending uncommitted keys (no newer commit),
+// while allowing historical orphan locks whose older commit record was superseded and GC'd
+// to be cleaned alongside sibling keys that still retain their commit record.
+butil::Status ObserveRollbackKey(RollbackDecisionTracker &tracker, const KeyTxnWriteState &state,
+                                 const store::RegionPtr &region, int64_t start_ts) {
+  if (state.commit_ts > 0) {
+    if (tracker.saw_committed && tracker.committed_ts != state.commit_ts) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "conflicting commit timestamps during rollback");
+    }
+    if (tracker.saw_pending_uncommitted || tracker.saw_rolled_back) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "conflicting commit evidence during rollback");
+    }
+    tracker.saw_committed = true;
+    tracker.committed_ts = state.commit_ts;
+    return butil::Status::OK();
+  }
+  if (state.rolled_back) {
+    if (tracker.saw_committed) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "conflicting commit evidence during rollback");
+    }
+    tracker.saw_rolled_back = true;
+  }
+  // An unrelated overwrite of a failed prewrite is harmless until GC could
+  // have removed the original decision. An exact rollback also rules out a commit.
+  if (state.has_newer_commit && !state.rolled_back && GetTenantGcSafePoint(region, tracker.safe_point) > start_ts) {
+    tracker.saw_possible_gc = true;
+  }
+  if (!state.has_newer_commit) {
+    if (tracker.saw_committed) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "conflicting commit evidence during rollback");
+    }
+    tracker.saw_pending_uncommitted = true;
+  }
+  if (tracker.saw_pending_uncommitted && tracker.saw_possible_gc) {
+    return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "cannot roll back pending key after possible commit GC");
+  }
+  return butil::Status::OK();
+}
+
+// Callers hold the key latches from the matching lock read through Raft apply.
+butil::Status DeleteOrphanLocks(const std::shared_ptr<Engine> &raft_engine, const std::shared_ptr<Context> &ctx,
+                                const std::vector<std::string> &keys) {
+  if (keys.empty()) {
+    return butil::Status::OK();
+  }
+  pb::raft::TxnRaftRequest request;
+  auto *deletes = request.mutable_multi_cf_put_and_delete()->add_deletes_with_cf();
+  deletes->set_cf_name(Constant::kTxnLockCF);
+  for (const auto &key : keys) {
+    deletes->add_keys(mvcc::Codec::EncodeKey(key, Constant::kLockVer));
+  }
+  auto status = raft_engine->Write(ctx, WriteDataBuilder::BuildWrite(request));
+  if (status.error_code() == EPERM) {
+    return butil::Status(pb::error::Errno::ERAFT_NOTLEADER, status.error_str());
+  }
+  return status;
+}
+
+}  // namespace
+
+butil::Status TxnEngineHelper::Prewrite(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
+                                        std::shared_ptr<Context> ctx, store::RegionPtr region,
+                                        const std::vector<pb::store::Mutation> &mutations,
+                                        const std::string &primary_lock, int64_t start_ts, int64_t lock_ttl,
+                                        int64_t txn_size, bool try_one_pc, int64_t min_commit_ts, int64_t max_commit_ts,
+                                        const std::vector<int64_t> &pessimistic_checks,
+                                        const std::map<int64_t, int64_t> &for_update_ts_checks,
+                                        const std::map<int64_t, std::string> &lock_extra_datas,
+                                        const std::vector<std::string> &secondaries, bool async_commit_requested) {
   BvarLatencyGuard bvar_guard(&g_txn_prewrite_latency);
 
   DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
@@ -2537,10 +2890,16 @@ butil::Status TxnEngineHelper::Prewrite(
   // ((key, value, lock_info, is_pessimistic_lock))
   std::vector<std::tuple<std::string, std::string, pb::store::LockInfo, bool>> locks_for_1pc;
 
-  bool use_async_commit = false;
-  if (!secondaries.empty()) {
-    use_async_commit = true;
+  bool use_async_commit = async_commit_requested || !secondaries.empty();
+  const bool optimistic_2pc = !try_one_pc && !use_async_commit && for_update_ts_checks.empty() &&
+                              std::all_of(pessimistic_checks.begin(), pessimistic_checks.end(), [](int64_t check) {
+                                return check == pb::store::TxnPrewriteRequest::SKIP_PESSIMISTIC_CHECK;
+                              });
+  TxnDecisionGuard decision_guard(ctx->RegionId(), start_ts, std::nullopt, optimistic_2pc);
+  if (!decision_guard.Acquired()) {
+    return TxnDecisionGuard::Busy();
   }
+
   auto *response = dynamic_cast<pb::store::TxnPrewriteResponse *>(ctx->Response());
   if (response == nullptr) {
     DINGO_LOG(ERROR) << fmt::format("[txn][region({})] Prewrite, start_ts: {}", region->Id(), start_ts)
@@ -2557,6 +2916,79 @@ butil::Status TxnEngineHelper::Prewrite(
     return butil::Status(pb::error::Errno::EINTERNAL, "init txn_reader failed");
   }
 
+  KeyTxnWriteState in_region_pk_state;
+  const auto region_range = region->Range(false);
+  if (IsKeyInRegionRange(region_range, primary_lock)) {
+    auto pk_st = InspectKeyTxnWriteState(raw_engine, txn_reader, primary_lock, start_ts, in_region_pk_state);
+    if (!pk_st.ok()) {
+      error->set_errcode(static_cast<pb::error::Errno>(pk_st.error_code()));
+      error->set_errmsg(pk_st.error_str());
+      return pk_st;
+    }
+    if (in_region_pk_state.rolled_back) {
+      auto *write_conflict = response->add_txn_result()->mutable_write_conflict();
+      write_conflict->set_reason(::dingodb::pb::store::WriteConflict_Reason::WriteConflict_Reason_SelfRolledBack);
+      write_conflict->set_start_ts(start_ts);
+      write_conflict->set_conflict_ts(start_ts);
+      write_conflict->set_key(primary_lock);
+      return butil::Status::OK();
+    }
+  }
+
+  // Check the entire batch before staging data, registering in-memory locks or falling back from async/1PC.
+  // A committed mutation can appear last, and the primary may belong to another region.
+  int64_t already_committed_ts = in_region_pk_state.commit_ts;
+  for (const auto &mutation : mutations) {
+    KeyTxnWriteState key_state;
+    auto state_st = InspectKeyTxnWriteState(raw_engine, txn_reader, mutation.key(), start_ts, key_state);
+    if (!state_st.ok()) {
+      error->set_errcode(static_cast<pb::error::Errno>(state_st.error_code()));
+      error->set_errmsg(state_st.error_str());
+      return state_st;
+    }
+    if (key_state.rolled_back) {
+      auto *write_conflict = response->add_txn_result()->mutable_write_conflict();
+      write_conflict->set_reason(::dingodb::pb::store::WriteConflict_Reason::WriteConflict_Reason_SelfRolledBack);
+      write_conflict->set_start_ts(start_ts);
+      write_conflict->set_conflict_ts(start_ts);
+      write_conflict->set_key(mutation.key());
+      return butil::Status::OK();
+    }
+    if (key_state.commit_ts > 0) {
+      if (already_committed_ts > 0 && already_committed_ts != key_state.commit_ts) {
+        error->set_errcode(pb::error::Errno::EINTERNAL);
+        error->set_errmsg("inconsistent committed timestamps in prewrite");
+        return butil::Status(pb::error::Errno::EINTERNAL, "inconsistent committed timestamps in prewrite");
+      }
+      already_committed_ts = key_state.commit_ts;
+      continue;
+    }
+    if (in_region_pk_state.commit_ts > 0 && mutation.op() != pb::store::Op::CheckNotExists) {
+      pb::store::LockInfo lock;
+      auto status = ReadLockForResolution(txn_reader, mutation.key(), lock);
+      if (!status.ok()) {
+        error->set_errcode(static_cast<pb::error::Errno>(status.error_code()));
+        error->set_errmsg(status.error_str());
+        return status;
+      }
+      if (lock.lock_ts() != start_ts || lock.primary_lock() != primary_lock ||
+          lock.lock_type() == pb::store::Op::Lock) {
+        error->set_errcode(pb::error::Errno::EILLEGAL_PARAMTETERS);
+        error->set_errmsg("cannot prewrite new secondary key after primary already committed");
+        return butil::Status(error->errcode(), error->errmsg());
+      }
+    }
+  }
+  if (already_committed_ts > 0) {
+    if (use_async_commit) {
+      response->set_min_commit_ts(already_committed_ts);
+    }
+    if (try_one_pc) {
+      response->set_one_pc_commit_ts(already_committed_ts);
+    }
+    return butil::Status::OK();
+  }
+
   // for every mutation, check and do prewrite, if any one of the mutation is failed, the whole prewrite is failed
   for (int64_t i = 0; i < mutations.size(); i++) {
     const auto &mutation = mutations[i];
@@ -2566,8 +2998,6 @@ butil::Status TxnEngineHelper::Prewrite(
     pb::store::LockInfo prev_lock_info;
     auto ret = txn_reader.GetLockInfo(mutation.key(), prev_lock_info);
     if (!ret.ok()) {
-      // TODO: do read before write to raft state machine
-      // Now we need to fatal exit to prevent data inconsistency between raft peers
       DINGO_LOG(ERROR) << fmt::format("[txn][region({})] Prewrite, start_ts: {}", region->Id(), start_ts)
                        << ", get lock info failed, key: " << Helper::StringToHex(mutation.key())
                        << ", status: " << ret.error_str();
@@ -2975,7 +3405,6 @@ butil::Status TxnEngineHelper::Prewrite(
         << ", region_epoch: " << ctx->RegionEpoch().ShortDebugString() << ", mutations_size: " << mutations.size();
     return butil::Status::OK();
   }
-
   if (try_one_pc) {
     auto ret4 = OnePCommit(raft_engine, ctx, region, start_ts, final_min_commit_ts, locks_for_1pc, kv_puts_data);
     if (!ret4.ok()) {
@@ -2987,7 +3416,7 @@ butil::Status TxnEngineHelper::Prewrite(
     response->set_one_pc_commit_ts(final_min_commit_ts);
     return ret4;
   }
-  FallbackTo1PCLocks(kv_puts_lock, locks_for_1pc);
+  FallbackTo1PCLocks(kv_puts_lock, kv_puts_data, locks_for_1pc);
   return DoPreWrite(raft_engine, ctx, region->Id(), start_ts, mutations.size(), kv_puts_data, kv_puts_lock);
 }
 
@@ -2997,6 +3426,10 @@ butil::Status TxnEngineHelper::Commit(RawEnginePtr raw_engine, std::shared_ptr<E
                                       std::shared_ptr<Context> ctx, store::RegionPtr region, int64_t start_ts,
                                       int64_t commit_ts, const std::vector<std::string> &keys) {
   BvarLatencyGuard bvar_guard(&g_txn_commit_latency);
+  TxnDecisionGuard decision_guard(ctx->RegionId(), start_ts, commit_ts);
+  if (!decision_guard.Acquired()) {
+    return TxnDecisionGuard::Busy();
+  }
 
   DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
       << fmt::format("[txn][region({})] Commit, start_ts: {}", ctx->RegionId(), start_ts)
@@ -3048,10 +3481,31 @@ butil::Status TxnEngineHelper::Commit(RawEnginePtr raw_engine, std::shared_ptr<E
   auto *txn_result = response->mutable_txn_result();
 
   // for every key, check and do commit, if primary key is failed, the whole commit is failed
+  const auto unique_keys = DeduplicateKeysPreservingOrder(keys);
+  const auto region_range = region->Range(false);
+  std::unordered_set<std::string> checked_primaries;
   std::vector<pb::store::LockInfo> lock_infos;
-  for (const auto &key : keys) {
+  std::vector<std::string> orphan_locks_to_delete;
+
+  auto set_self_rolled_back = [&](const std::string &conflict_key) {
+    auto *write_conflict = txn_result->mutable_write_conflict();
+    write_conflict->set_reason(::dingodb::pb::store::WriteConflict_Reason::WriteConflict_Reason_SelfRolledBack);
+    write_conflict->set_start_ts(start_ts);
+    write_conflict->set_conflict_ts(start_ts);
+    write_conflict->set_key(conflict_key);
+  };
+
+  auto set_commit_ts_expired = [&](const std::string &expired_key, int64_t required_min_commit_ts) {
+    auto *commit_ts_expired = txn_result->mutable_commit_ts_expired();
+    commit_ts_expired->set_start_ts(start_ts);
+    commit_ts_expired->set_attempted_commit_ts(commit_ts);
+    commit_ts_expired->set_key(expired_key);
+    commit_ts_expired->set_min_commit_ts(required_min_commit_ts);
+  };
+
+  for (const auto &key : unique_keys) {
     pb::store::LockInfo lock_info;
-    auto ret = txn_reader.GetLockInfo(key, lock_info);
+    auto ret = ReadLockForResolution(txn_reader, key, lock_info);
     if (!ret.ok()) {
       DINGO_LOG(ERROR) << fmt::format("[txn][region({})] Commit, start_Ts: {}, commit_ts: {}", region->Id(), start_ts,
                                       commit_ts)
@@ -3061,24 +3515,83 @@ butil::Status TxnEngineHelper::Commit(RawEnginePtr raw_engine, std::shared_ptr<E
       return ret;
     }
 
-    // // if lock is not exist, return TxnNotFound
-    // if (lock_info.primary_lock().empty()) {
-    //   DINGO_LOG(WARNING) << fmt::format("[txn][region({})] Commit, start_Ts: {}, commit_ts: {}", region->Id(),
-    //   start_ts,
-    //                                     commit_ts)
-    //                      << ", txn_not_found with lock_info empty, key: " << Helper::StringToHex(key) << ",
-    //                      start_ts: " << start_ts;
+    KeyTxnWriteState key_state;
+    ret = InspectKeyTxnWriteState(raw_engine, txn_reader, key, start_ts, key_state);
+    if (!ret.ok()) {
+      error->set_errcode(static_cast<pb::error::Errno>(ret.error_code()));
+      error->set_errmsg(ret.error_str());
+      return ret;
+    }
 
-    //   auto *txn_not_found = txn_result->mutable_txn_not_found();
-    //   txn_not_found->set_start_ts(start_ts);
+    if (lock_info.lock_ts() == start_ts && lock_info.primary_lock() != key &&
+        IsKeyInRegionRange(region_range, lock_info.primary_lock()) &&
+        checked_primaries.insert(lock_info.primary_lock()).second) {
+      const auto &pk = lock_info.primary_lock();
+      KeyTxnWriteState pk_state;
+      ret = InspectKeyTxnWriteState(raw_engine, txn_reader, pk, start_ts, pk_state);
+      if (!ret.ok()) {
+        error->set_errcode(static_cast<pb::error::Errno>(ret.error_code()));
+        error->set_errmsg(ret.error_str());
+        return ret;
+      }
+      if (pk_state.rolled_back) {
+        set_self_rolled_back(pk);
+        return butil::Status::OK();
+      }
+      if (pk_state.commit_ts > 0 && pk_state.commit_ts != commit_ts) {
+        error->set_errcode(pb::error::Errno::EILLEGAL_PARAMTETERS);
+        error->set_errmsg("conflicting commit_ts with committed in-region primary");
+        return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS,
+                             "conflicting commit_ts with committed in-region primary");
+      }
+      if (pk_state.commit_ts == 0) {
+        pb::store::LockInfo pk_lock;
+        ret = ReadLockForResolution(txn_reader, pk, pk_lock);
+        if (!ret.ok()) {
+          error->set_errcode(static_cast<pb::error::Errno>(ret.error_code()));
+          error->set_errmsg(ret.error_str());
+          return ret;
+        }
+        if (pk_lock.lock_ts() != start_ts) {
+          if (pk_lock.lock_ts() > 0) {
+            *txn_result->mutable_locked() = pk_lock;
+          } else {
+            auto *txn_not_found = txn_result->mutable_txn_not_found();
+            txn_not_found->set_start_ts(start_ts);
+            txn_not_found->set_primary_key(pk);
+            txn_not_found->set_key(key);
+          }
+          return butil::Status::OK();
+        }
+        if (pk_lock.lock_type() == pb::store::Op::Lock) {
+          *txn_result->mutable_locked() = pk_lock;
+          return butil::Status::OK();
+        }
+        if (pk_lock.min_commit_ts() > 0 && commit_ts < pk_lock.min_commit_ts()) {
+          set_commit_ts_expired(pk, pk_lock.min_commit_ts());
+          return butil::Status::OK();
+        }
+      }
+    }
 
-    //   return butil::Status::OK();
-    // }
+    if (key_state.commit_ts > 0) {
+      if (key_state.commit_ts != commit_ts) {
+        error->set_errcode(pb::error::Errno::EILLEGAL_PARAMTETERS);
+        error->set_errmsg("key already committed with different commit_ts");
+        return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "key already committed with different commit_ts");
+      }
+      if (lock_info.lock_ts() == start_ts) {
+        orphan_locks_to_delete.push_back(key);
+      }
+      continue;
+    }
+
+    if (key_state.rolled_back) {
+      set_self_rolled_back(key);
+      return butil::Status::OK();
+    }
 
     if (lock_info.lock_ts() == start_ts) {
-      // lock_ts match start_ts, check if lock_type is Put/Delete/PutIfAbsent
-      // If this is a pessimistic lock in Lock phase, return LockInfo
-      // If this is not a Put/Delete/PutIfAbsent, return LockInfo
       if (lock_info.lock_type() == pb::store::Op::Lock) {
         DINGO_LOG(ERROR) << fmt::format("[txn][region({})] Commit, start_Ts: {}, commit_ts: {}", region->Id(), start_ts,
                                         commit_ts)
@@ -3096,76 +3609,16 @@ butil::Status TxnEngineHelper::Commit(RawEnginePtr raw_engine, std::shared_ptr<E
         return butil::Status::OK();
       }
 
-      // check if the commit_ts is bigger than min_commit_ts, if not, return CommitTsExpired, the executor should
-      // get a new tso from coordinator, then commit again.
       if (lock_info.min_commit_ts() > 0 && commit_ts < lock_info.min_commit_ts()) {
-        // the min_commit_ts is already setup and commit_ts is less than min_commit_ts, return CommitTsExpired
-        auto *commit_ts_expired = txn_result->mutable_commit_ts_expired();
-        commit_ts_expired->set_start_ts(start_ts);
-        commit_ts_expired->set_attempted_commit_ts(commit_ts);
-        commit_ts_expired->set_key(key);
-        commit_ts_expired->set_min_commit_ts(lock_info.min_commit_ts());
-
+        set_commit_ts_expired(key, lock_info.min_commit_ts());
         return butil::Status::OK();
+      }
+
+      ret = ValidateAsyncSecondaries(raw_engine, txn_reader, region_range, lock_info, commit_ts, txn_result);
+      if (!ret.ok() || txn_result->has_write_conflict() || txn_result->has_commit_ts_expired()) {
+        return ret;
       }
     } else {
-      // check if the key is already committed, if it is committed can skip it
-      pb::store::WriteInfo write_info;
-      int64_t prev_commit_ts = 0;
-      auto ret2 =
-          txn_reader.GetWriteInfo(start_ts, commit_ts, start_ts, key, false, true, true, write_info, prev_commit_ts);
-      if (!ret2.ok()) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] Commit, start_Ts: {}, commit_ts: {}", region->Id(), start_ts,
-                                        commit_ts)
-                         << ", get write info failed, key: " << Helper::StringToHex(key)
-                         << ", status: " << ret2.error_str();
-        error->set_errcode(static_cast<pb::error::Errno>(ret2.error_code()));
-        error->set_errmsg(ret2.error_str());
-        return ret2;
-      }
-
-      // if prev_commit_ts == commit_ts, means this key of start_ts is already committed, can skip it
-      if (prev_commit_ts == commit_ts) {
-        DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
-            << fmt::format("[txn][region({})] Commit, start_Ts: {}, commit_ts: {}", region->Id(), start_ts, commit_ts)
-            << ", key: " << Helper::StringToHex(key) << " is already committed, prev_commit_ts: " << prev_commit_ts;
-        continue;
-      }
-
-      // check if the key is already rollbacked, if it is rollbacked, return WriteConflict
-      // if there is a rollback, there will be a key | start_ts : WriteInfo| in write_cf
-      auto ret1 = txn_reader.GetRollbackInfo(start_ts, key, write_info);
-      if (!ret1.ok()) {
-        DINGO_LOG(FATAL) << fmt::format("[txn][region({})] Commit, start_Ts: {}, commit_ts: {}", region->Id(), start_ts,
-                                        commit_ts)
-                         << ", get rollback info failed, key: " << Helper::StringToHex(key)
-                         << ", start_ts: " << start_ts << ", status: " << ret1.error_str();
-      }
-
-      if (write_info.start_ts() == start_ts) {
-        DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
-            << "find this transaction is rollbacked,return  SelfRolledBack , start_ts: " << start_ts
-            << ", write_info: " << write_info.ShortDebugString();
-
-        // prewrite meet write_conflict here
-        // add txn_result for response
-        // setup write_conflict ( this may not be necessary, when lock_info is set)
-        auto *write_conflict = txn_result->mutable_write_conflict();
-        write_conflict->set_reason(::dingodb::pb::store::WriteConflict_Reason::WriteConflict_Reason_SelfRolledBack);
-        write_conflict->set_start_ts(start_ts);
-        write_conflict->set_conflict_ts(start_ts);
-        write_conflict->set_key(key);
-        // write_conflict->set_primary_key(lock_info.primary_lock());
-
-        DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
-            << fmt::format("[txn][region({})] Commit,", region->Id())
-            << ", meet key is rollbacked, return write_conflict, start_ts: " << start_ts
-            << ", write_info: " << write_info.ShortDebugString();
-
-        return butil::Status::OK();
-      }
-
-      // if lock is exists but start_ts is not equal to lock_ts, return locked
       if (lock_info.lock_ts() > 0) {
         DINGO_LOG(WARNING) << fmt::format("[txn][region({})] Commit, start_Ts: {}, commit_ts: {}", region->Id(),
                                           start_ts, commit_ts)
@@ -3176,7 +3629,6 @@ butil::Status TxnEngineHelper::Commit(RawEnginePtr raw_engine, std::shared_ptr<E
         return butil::Status::OK();
       }
 
-      // no committed and no rollbacked, there may be BUG
       auto *txn_not_found = txn_result->mutable_txn_not_found();
       txn_not_found->set_start_ts(start_ts);
       txn_not_found->set_key(key);
@@ -3184,24 +3636,25 @@ butil::Status TxnEngineHelper::Commit(RawEnginePtr raw_engine, std::shared_ptr<E
       DINGO_LOG(ERROR) << fmt::format("[txn][region({})] Commit, start_Ts: {}, commit_ts: {}", region->Id(), start_ts,
                                       commit_ts)
                        << ", no committed and no rollbacked, there may be BUG, key: " << Helper::StringToHex(key)
-                       << ", start_ts: " << start_ts << ", write_info: " << write_info.ShortDebugString();
+                       << ", start_ts: " << start_ts;
 
       return butil::Status::OK();
     }
-    // now txn is match, prepare to commit
     lock_infos.push_back(lock_info);
   }
 
-  auto ret = DoTxnCommit(raw_engine, raft_engine, ctx, region, lock_infos, start_ts, commit_ts);
-  if (!ret.ok()) {
-    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] Commit, commit_ts: {}, start_ts: {}", region->Id(), commit_ts,
-                                    start_ts)
-                     << ", do txn commit failed, status: " << ret.error_str();
-    error->set_errcode(static_cast<pb::error::Errno>(ret.error_code()));
-    error->set_errmsg(ret.error_str());
-    return ret;
+  if (!lock_infos.empty() || !orphan_locks_to_delete.empty()) {
+    auto ret = DoTxnCommit(raw_engine, raft_engine, ctx, region, lock_infos, start_ts, commit_ts,
+                           orphan_locks_to_delete, txn_reader.GetSnapshot());
+    if (!ret.ok()) {
+      DINGO_LOG(ERROR) << fmt::format("[txn][region({})] Commit, commit_ts: {}, start_ts: {}", region->Id(), commit_ts,
+                                      start_ts)
+                       << ", do txn commit failed, status: " << ret.error_str();
+      error->set_errcode(static_cast<pb::error::Errno>(ret.error_code()));
+      error->set_errmsg(ret.error_str());
+      return ret;
+    }
   }
-
   return butil::Status::OK();
 }
 
@@ -3210,7 +3663,8 @@ bvar::LatencyRecorder g_txn_do_commit_latency("dingo_txn_do_commit");
 butil::Status TxnEngineHelper::DoTxnCommit(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
                                            std::shared_ptr<Context> ctx, store::RegionPtr region,
                                            const std::vector<pb::store::LockInfo> &lock_infos, int64_t start_ts,
-                                           int64_t commit_ts) {
+                                           int64_t commit_ts, const std::vector<std::string> &orphan_locks,
+                                           const SnapshotPtr &snapshot) {
   BvarLatencyGuard bvar_guard(&g_txn_do_commit_latency);
 
   DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
@@ -3220,9 +3674,16 @@ butil::Status TxnEngineHelper::DoTxnCommit(RawEnginePtr raw_engine, std::shared_
 
   // create reader and writer
   auto reader = raw_engine->Reader();
+  if (snapshot == nullptr) {
+    return butil::Status(pb::error::EINTERNAL, "missing transaction snapshot for commit");
+  }
 
   std::vector<pb::common::KeyValue> kv_puts_write;
   std::vector<std::string> kv_deletes_lock;
+  std::vector<std::string> pending_inline_data;
+  for (const auto &key : orphan_locks) {
+    kv_deletes_lock.push_back(mvcc::Codec::EncodeKey(key, Constant::kLockVer));
+  }
 
   pb::raft::TxnRaftRequest txn_raft_request;
   auto *cf_put_delete = txn_raft_request.mutable_multi_cf_put_and_delete();
@@ -3235,6 +3696,7 @@ butil::Status TxnEngineHelper::DoTxnCommit(RawEnginePtr raw_engine, std::shared_
   auto *document_add = cf_put_delete->mutable_document_add();
   auto *document_del = cf_put_delete->mutable_document_del();
 
+  std::optional<int64_t> safe_point;
   // for every key, check and do commit, if primary key is failed, the whole commit is failed
   for (const auto &lock_info : lock_infos) {
     // 1.delete lock from lock_cf
@@ -3249,16 +3711,9 @@ butil::Status TxnEngineHelper::DoTxnCommit(RawEnginePtr raw_engine, std::shared_
 
     // 2.put data to write_cf
     std::string data_value;
-    if (!lock_info.short_value().empty()) {
-      data_value = lock_info.short_value();
-    } else if (lock_info.lock_type() == pb::store::Put) {
-      auto ret = reader->KvGet(Constant::kTxnDataCF, mvcc::Codec::EncodeKey(lock_info.key(), start_ts), data_value);
-      if (!ret.ok() && ret.error_code() != pb::error::Errno::EKEY_NOT_FOUND) {
-        DINGO_LOG(FATAL) << fmt::format("[txn][region({})] DoTxnCommit, start_ts: {} commit_ts: {}", region->Id(),
-                                        start_ts, commit_ts)
-                         << ", get data failed, key: " << lock_info.key() << ", start_ts: " << start_ts
-                         << ", status: " << ret.error_str() << ", lock_info: " << lock_info.ShortDebugString();
-      }
+    auto value_status = LoadPendingValue(reader, snapshot, region, lock_info, commit_ts, safe_point, data_value);
+    if (!value_status.ok()) {
+      return value_status;
     }
 
     {
@@ -3271,6 +3726,11 @@ butil::Status TxnEngineHelper::DoTxnCommit(RawEnginePtr raw_engine, std::shared_
       write_info.set_op(lock_info.lock_type());
       if (!lock_info.short_value().empty()) {
         write_info.set_short_value(data_value);
+      } else if (lock_info.lock_type() == pb::store::Op::Put &&
+                 data_value.size() <= FLAGS_max_short_value_in_write_cf) {
+        // Move the temporary value into write_cf in the same Raft command.
+        write_info.set_short_value(data_value);
+        pending_inline_data.push_back(mvcc::Codec::EncodeKey(lock_info.key(), start_ts));
       }
       kv.set_value(write_info.SerializeAsString());
 
@@ -3370,6 +3830,13 @@ butil::Status TxnEngineHelper::DoTxnCommit(RawEnginePtr raw_engine, std::shared_
     }
   }
 
+  if (!pending_inline_data.empty()) {
+    auto *deletes = cf_put_delete->add_deletes_with_cf();
+    deletes->set_cf_name(Constant::kTxnDataCF);
+    for (const auto &key : pending_inline_data) {
+      deletes->add_keys(key);
+    }
+  }
   auto ret = raft_engine->Write(ctx, WriteDataBuilder::BuildWrite(txn_raft_request));
   if (ret.error_code() == EPERM) {
     DINGO_LOG(ERROR) << fmt::format("[txn][region({})] DoTxnCommit, start_ts: {} commit_ts: {}", region->Id(), start_ts,
@@ -3388,6 +3855,10 @@ butil::Status TxnEngineHelper::CheckTxnStatus(RawEnginePtr raw_engine, std::shar
                                               int64_t lock_ts, int64_t caller_start_ts, int64_t current_ts,
                                               bool force_sync_commit, bool rollback_if_not_exist) {
   BvarLatencyGuard bvar_guard(&g_txn_check_txn_status_latency);
+  TxnDecisionGuard decision_guard(ctx->RegionId(), lock_ts);
+  if (!decision_guard.Acquired()) {
+    return TxnDecisionGuard::Busy();
+  }
 
   DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
       << fmt::format("[txn][region({})] CheckTxnStatus, primary_key: {}", ctx->RegionId(),
@@ -3409,7 +3880,7 @@ butil::Status TxnEngineHelper::CheckTxnStatus(RawEnginePtr raw_engine, std::shar
 
   auto region = Server::GetInstance().GetRegion(ctx->RegionId());
   if (region == nullptr) {
-    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] CheckTxnStatus", region->Id())
+    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] CheckTxnStatus", ctx->RegionId())
                      << ", region is not found, region_id: " << ctx->RegionId();
     return butil::Status(pb::error::Errno::EREGION_NOT_FOUND, "region is not found");
   }
@@ -3433,28 +3904,50 @@ butil::Status TxnEngineHelper::CheckTxnStatus(RawEnginePtr raw_engine, std::shar
 
   // get lock info
   pb::store::LockInfo lock_info;
-  auto ret = txn_reader.GetLockInfo(primary_key, lock_info);
+  auto ret = ReadLockForResolution(txn_reader, primary_key, lock_info);
   if (!ret.ok()) {
-    DINGO_LOG(FATAL) << fmt::format("[txn][region({})] CheckTxnStatus, ", region->Id())
-                     << ", get lock info failed, primary_key: " << Helper::StringToHex(primary_key)
-                     << ", lock_ts: " << lock_ts << ", status: " << ret.error_str();
+    return ret;
+  }
+  const bool matching_lock = lock_info.lock_ts() == lock_ts;
+  if (matching_lock && lock_info.key() != lock_info.primary_lock()) {
+    *txn_result->mutable_primary_mismatch()->mutable_lock_info() = lock_info;
+    return butil::Status::OK();
   }
 
-  // if the lock_ts is matched, we will check if we can update the min_commit_ts. The new commit_ts will be the
-  // caller_start_ts.
-  if (lock_info.lock_ts() == lock_ts) {
-    // the lock is exists, check if it is expired, if not expired, return conflict, if expired, do rollback
-    // check if this is a primary key
-    if (lock_info.key() != lock_info.primary_lock()) {
-      DINGO_LOG(WARNING) << fmt::format("[txn][region({})] CheckTxnStatus,", region->Id())
-                         << ", primary mismatch, primary_key: " << Helper::StringToHex(primary_key)
-                         << ", lock_ts: " << lock_ts << ", lock_info: " << lock_info.ShortDebugString();
-
-      auto *primary_mismatch = txn_result->mutable_primary_mismatch();
-      *(primary_mismatch->mutable_lock_info()) = lock_info;
-      return butil::Status::OK();
+  KeyTxnWriteState state;
+  ret = InspectKeyTxnWriteState(raw_engine, txn_reader, primary_key, lock_ts, state);
+  if (!ret.ok()) {
+    return ret;
+  }
+  if (state.commit_ts > 0) {
+    if (matching_lock) {
+      ret = DeleteOrphanLocks(raft_engine, ctx, {primary_key});
+      if (!ret.ok()) {
+        return ret;
+      }
     }
+    response->set_lock_ttl(0);
+    response->set_commit_ts(state.commit_ts);
+    response->set_action(pb::store::Action::LockNotExistDoNothing);
+    return butil::Status::OK();
+  }
 
+  if (state.rolled_back) {
+    if (matching_lock) {
+      std::vector<std::string> with_data, without_data, missing;
+      (lock_info.short_value().empty() ? with_data : without_data).push_back(primary_key);
+      ret = DoRollback(raw_engine, raft_engine, ctx, with_data, without_data, missing, lock_ts);
+      if (!ret.ok()) {
+        return ret;
+      }
+    }
+    response->set_lock_ttl(0);
+    response->set_commit_ts(0);
+    response->set_action(pb::store::Action::LockNotExistRollback);
+    return butil::Status::OK();
+  }
+
+  if (matching_lock) {
     // for async commit
     if (lock_info.use_async_commit()) {
       if (force_sync_commit) {
@@ -3574,68 +4067,22 @@ butil::Status TxnEngineHelper::CheckTxnStatus(RawEnginePtr raw_engine, std::shar
     response->set_commit_ts(0);
     response->set_action(::dingodb::pb::store::Action::TTLExpireRollback);
     return butil::Status::OK();
-  } else {
-    // the lock is not exists, check if it is rollbacked or committed
-    // try to get if there is a rollback to lock_ts
-    pb::store::WriteInfo write_info;
-    auto ret1 = txn_reader.GetRollbackInfo(lock_ts, primary_key, write_info);
-    if (!ret1.ok()) {
-      DINGO_LOG(FATAL) << fmt::format("[txn][region({})] CheckTxnStatus, ", region->Id())
-                       << ", get rollback info failed, primary_key: " << Helper::StringToHex(primary_key)
-                       << ", lock_ts: " << lock_ts << ", status: " << ret1.error_str();
-    }
+  }
 
-    if (write_info.start_ts() == lock_ts) {
-      // rollback, return rollback
-      response->set_lock_ttl(0);
-      response->set_commit_ts(0);
-      response->set_action(pb::store::Action::LockNotExistRollback);
-      return butil::Status::OK();
-    }
-
-    // if there is not a rollback to lock_ts, try to get the commit_ts
-    int64_t commit_ts = 0;
-    auto ret2 = txn_reader.GetWriteInfo(lock_ts, Constant::kMaxVer, lock_ts, primary_key, false, true, true, write_info,
-                                        commit_ts);
-    if (!ret2.ok()) {
-      DINGO_LOG(FATAL) << fmt::format("[txn][region({})] CheckTxnStatus,", region->Id())
-                       << ", get write info failed, primary_key: " << Helper::StringToHex(primary_key)
-                       << ", lock_ts: " << lock_ts << ", status: " << ret2.error_str();
-    }
-
-    if (commit_ts == 0) {
-      if (rollback_if_not_exist) {
-        auto ret3 = MarkRollBackOnMissingLock(raw_engine, raft_engine, ctx, primary_key, lock_ts);
-        if (!ret3.ok()) {
-          DINGO_LOG(ERROR) << fmt::format("[txn][region({})] CheckTxnStatus", region->Id())
-                           << ", MarkRollBackOnMissingLock failed";
-          return butil::Status(pb::error::Errno::EINTERNAL, "MarkRollBackOnMissingLock failed");
-        }
-        response->set_lock_ttl(0);
-        response->set_commit_ts(0);
-        response->set_action(pb::store::Action::LockNotExistRollback);
-        return butil::Status::OK();
-      }
-
-      // it seems there is a lock previously exists, but it is not committed, and there is no rollback, there must
-      // be some error, return TxnNotFound
-      auto *txn_not_found = txn_result->mutable_txn_not_found();
-      txn_not_found->set_primary_key(primary_key);
-      txn_not_found->set_start_ts(lock_ts);
-      DINGO_LOG(ERROR)
-          << fmt::format("[txn][region({})] CheckTxnStatus,", region->Id())
-          << ", cannot found the transaction, maybe some error ocurred, return txn_not_found, primary_key: "
-          << Helper::StringToHex(primary_key) << ", lock_ts: " << lock_ts
-          << ", lock_info: " << lock_info.ShortDebugString();
-      return butil::Status::OK();
-    }
-
-    // commit, return committed
-    response->set_lock_ttl(0);
-    response->set_commit_ts(commit_ts);
-    response->set_action(pb::store::Action::LockNotExistDoNothing);
+  if (!rollback_if_not_exist) {
+    auto *txn_not_found = txn_result->mutable_txn_not_found();
+    txn_not_found->set_primary_key(primary_key);
+    txn_not_found->set_start_ts(lock_ts);
     return butil::Status::OK();
   }
+  ret = MarkRollBackOnMissingLock(raw_engine, raft_engine, ctx, primary_key, lock_ts);
+  if (!ret.ok()) {
+    return ret;
+  }
+  response->set_lock_ttl(0);
+  response->set_commit_ts(0);
+  response->set_action(pb::store::Action::LockNotExistRollback);
+  return butil::Status::OK();
 }
 
 bvar::LatencyRecorder g_txn_batch_rollback_latency("dingo_txn_batch_rollback");
@@ -3644,6 +4091,10 @@ butil::Status TxnEngineHelper::BatchRollback(RawEnginePtr raw_engine, std::share
                                              std::shared_ptr<Context> ctx, int64_t start_ts,
                                              const std::vector<std::string> &keys) {
   BvarLatencyGuard bvar_guard(&g_txn_batch_rollback_latency);
+  TxnDecisionGuard decision_guard(ctx->RegionId(), start_ts, /*decision=*/0);
+  if (!decision_guard.Acquired()) {
+    return TxnDecisionGuard::Busy();
+  }
 
   DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
       << fmt::format("[txn][region({})] BatchRollback, start_ts: {}", ctx->RegionId(), start_ts)
@@ -3658,7 +4109,7 @@ butil::Status TxnEngineHelper::BatchRollback(RawEnginePtr raw_engine, std::share
 
   auto region = Server::GetInstance().GetRegion(ctx->RegionId());
   if (region == nullptr) {
-    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] BatchRollback", region->Id())
+    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] BatchRollback", ctx->RegionId())
                      << ", region is not found, region_id: " << ctx->RegionId();
     return butil::Status(pb::error::Errno::EREGION_NOT_FOUND, "region is not found");
   }
@@ -3672,19 +4123,13 @@ butil::Status TxnEngineHelper::BatchRollback(RawEnginePtr raw_engine, std::share
     return butil::Status(pb::error::Errno::EINTERNAL, "init txn_reader failed");
   }
 
-  std::vector<pb::common::KeyValue> kv_puts_write;
-  std::vector<std::string> kv_deletes_lock;
-
   auto *response = dynamic_cast<pb::store::TxnBatchRollbackResponse *>(ctx->Response());
   if (response == nullptr) {
     DINGO_LOG(ERROR) << fmt::format("[txn][region({})] BatchRollback, start_ts: {}", region->Id(), start_ts)
                      << ", response is nullptr";
     return butil::Status(pb::error::Errno::EINTERNAL, "response is nullptr");
   }
-  auto *error = response->mutable_error();
   auto *txn_result = response->mutable_txn_result();
-
-  std::vector<std::string> keys_to_rollback;
 
   // if keys is not empty, we only do resolve lock for these keys
   if (keys.empty()) {
@@ -3695,53 +4140,17 @@ butil::Status TxnEngineHelper::BatchRollback(RawEnginePtr raw_engine, std::share
   std::vector<std::string> keys_to_rollback_with_data;
   std::vector<std::string> keys_to_rollback_without_data;
   std::vector<std::string> keys_miss_lock_to_rollback;
-  for (const auto &key : keys) {
+  for (const auto &key : DeduplicateKeysPreservingOrder(keys)) {
     pb::store::LockInfo lock_info;
-    auto ret = txn_reader.GetLockInfo(key, lock_info);
+    auto ret = ReadLockForResolution(txn_reader, key, lock_info);
     if (!ret.ok()) {
-      DINGO_LOG(FATAL) << fmt::format("[txn][region({})] BatchRollback, ", region->Id())
-                       << ", get lock info failed, key: " << Helper::StringToHex(key) << ", start_ts: " << start_ts
-                       << ", status: " << ret.error_str();
+      return ret;
     }
 
-    // when concurrency prewrite, prewrite secondary key success,but prewrite primary meet write conflict,rollback
-    // transaction,primary key lock not exist. we need record rollback for primary key for speeding up transaction
-    // conflict handling.
+    // A failed primary prewrite can leave only secondary locks. DoRollback
+    // checks the missing key for a commit before writing a rollback marker.
     if (lock_info.primary_lock().empty()) {
-      DINGO_LOG(INFO) << fmt::format("[txn][region({})] BatchRollback", region->Id())
-                      << ", txn_not_found with lock_info empty, key: " << Helper::StringToHex(key)
-                      << ", start_ts: " << start_ts;
-
-      // the lock is not exists, check if it is rollbacked or committed
-      // try to get if there is a rollback to lock_ts
-      pb::store::WriteInfo write_info;
-      auto ret1 = txn_reader.GetRollbackInfo(start_ts, key, write_info);
-      if (!ret1.ok()) {
-        DINGO_LOG(FATAL) << fmt::format("[txn][region({})] BatchRollback, ", region->Id())
-                         << ", get rollback info failed, key: " << Helper::StringToHex(key)
-                         << ", start_ts: " << start_ts << ", status: " << ret1.error_str();
-      }
-
-      if (write_info.start_ts() == start_ts) {
-        // has been rollbacked.
-        continue;
-      }
-
-      // if there is not a rollback to lock_ts, try to get the commit_ts
-      int64_t commit_ts = 0;
-      auto ret2 =
-          txn_reader.GetWriteInfo(start_ts, Constant::kMaxVer, start_ts, key, false, true, true, write_info, commit_ts);
-      if (!ret2.ok()) {
-        DINGO_LOG(FATAL) << fmt::format("[txn][region({})] BatchRollback,", region->Id())
-                         << ", get write info failed, key: " << Helper::StringToHex(key) << ", lock_ts: " << start_ts
-                         << ", status: " << ret2.error_str();
-      }
-
-      if (commit_ts == 0) {
-        keys_miss_lock_to_rollback.push_back(key);
-        DINGO_LOG(INFO) << fmt::format("[txn][region({})] BatchRollback,start_ts:{} key:{} MarkRollBackOnMissingLock.",
-                                       region->Id(), start_ts, Helper::StringToHex(key));
-      }
+      keys_miss_lock_to_rollback.push_back(key);
       continue;
     }
 
@@ -3797,72 +4206,184 @@ butil::Status TxnEngineHelper::BatchRollback(RawEnginePtr raw_engine, std::share
 
 bvar::LatencyRecorder g_txn_do_rollback_latency("dingo_txn_do_rollback");
 
-// DoRollback
-butil::Status TxnEngineHelper::DoRollback(RawEnginePtr /*raw_engine*/, std::shared_ptr<Engine> raft_engine,
-                                          std::shared_ptr<Context> ctx,
-                                          std::vector<std::string> &keys_to_rollback_with_data,
-                                          std::vector<std::string> &keys_to_rollback_without_data,
-                                          std::vector<std::string> &keys_miss_lock_to_rollback, int64_t start_ts) {
-  BvarLatencyGuard bvar_guard(&g_txn_do_rollback_latency);
+namespace {
 
-  DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
-      << "[txn]Rollback start_ts: " << start_ts << ", keys_count_with_data: " << keys_to_rollback_with_data.size()
-      << ", keys_count_without_data: " << keys_to_rollback_without_data.size()
-      << ", keys_miss_lock_to_rollback:" << keys_miss_lock_to_rollback.size();
-
+butil::Status DoRollbackInternal(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
+                                 std::shared_ptr<Context> ctx,
+                                 const std::vector<std::string> &keys_to_rollback_with_data,
+                                 const std::vector<std::string> &keys_to_rollback_without_data,
+                                 const std::vector<std::string> &keys_miss_lock_to_rollback, int64_t start_ts,
+                                 int64_t *known_commit_ts_io = nullptr, bool *known_rolled_back_io = nullptr) {
   if (keys_to_rollback_without_data.empty() && keys_to_rollback_with_data.empty() &&
       keys_miss_lock_to_rollback.empty()) {
     DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail) << "[txn]Rollback nothing to do, start_ts: " << start_ts;
     return butil::Status::OK();
   }
 
+  // Every rollback entry point holds the actual key latches (plus any in-region primary).
+  // Recheck all keys before building any data delete or rollback marker.
+  TxnReader reader(raw_engine);
+  auto status = reader.Init();
+  if (!status.ok()) {
+    return status;
+  }
+  const auto region = Server::GetInstance().GetRegion(ctx->RegionId());
+  if (region == nullptr) {
+    return butil::Status(pb::error::Errno::EREGION_NOT_FOUND, "region is not found");
+  }
+  const auto range = region->Range(false);
+
+  struct PreparedRollbackItem {
+    std::string key;
+    bool delete_lock{false};
+    bool delete_data{false};
+    KeyTxnWriteState state;
+  };
+
+  std::vector<PreparedRollbackItem> items;
+  items.reserve(keys_to_rollback_without_data.size() + keys_to_rollback_with_data.size() +
+                keys_miss_lock_to_rollback.size());
+  std::unordered_set<std::string> seen_keys;
+  auto add_items = [&](const std::vector<std::string> &src, bool delete_lock, bool delete_data) {
+    for (const auto &key : src) {
+      if (seen_keys.insert(key).second) {
+        items.push_back(PreparedRollbackItem{key, delete_lock, delete_data, KeyTxnWriteState{}});
+      }
+    }
+  };
+  add_items(keys_to_rollback_without_data, /*delete_lock=*/true, /*delete_data=*/false);
+  add_items(keys_to_rollback_with_data, /*delete_lock=*/true, /*delete_data=*/true);
+  add_items(keys_miss_lock_to_rollback, /*delete_lock=*/false, /*delete_data=*/false);
+
+  RollbackDecisionTracker tracker;
+  if (known_commit_ts_io != nullptr && *known_commit_ts_io > 0) {
+    tracker.saw_committed = true;
+    tracker.committed_ts = *known_commit_ts_io;
+  }
+  if (known_rolled_back_io != nullptr && *known_rolled_back_io) {
+    if (tracker.saw_committed) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "conflicting commit evidence during rollback");
+    }
+    tracker.saw_rolled_back = true;
+  }
+
+  std::unordered_set<std::string> checked_primaries;
+  std::vector<std::string> extra_missing_lock_primaries;
+  for (auto &item : items) {
+    status = InspectKeyTxnWriteState(raw_engine, reader, item.key, start_ts, item.state);
+    if (!status.ok()) {
+      return status;
+    }
+    status = ObserveRollbackKey(tracker, item.state, region, start_ts);
+    if (!status.ok()) {
+      return status;
+    }
+    if (item.delete_lock) {
+      pb::store::LockInfo lock;
+      status = ReadLockForResolution(reader, item.key, lock);
+      if (!status.ok()) {
+        return status;
+      }
+      if (lock.lock_ts() != start_ts) {
+        return butil::Status(pb::error::Errno::EINTERNAL, "lock changed during rollback");
+      }
+      const auto &primary = lock.primary_lock();
+      if (primary == item.key && lock.use_async_commit() && !item.state.rolled_back && item.state.commit_ts == 0) {
+        // A successful secondary commit removes its lock. Re-read the listed
+        // keys under the primary latch before making a durable rollback decision.
+        for (const auto &secondary : lock.secondaries()) {
+          if (!IsKeyInRegionRange(range, secondary)) {
+            continue;
+          }
+          KeyTxnWriteState secondary_state;
+          status = InspectKeyTxnWriteState(raw_engine, reader, secondary, start_ts, secondary_state);
+          if (!status.ok()) {
+            return status;
+          }
+          if (secondary_state.commit_ts > 0 || secondary_state.rolled_back || secondary_state.has_newer_commit) {
+            status = ObserveRollbackKey(tracker, secondary_state, region, start_ts);
+            if (!status.ok()) {
+              return status;
+            }
+          }
+        }
+      }
+      if (primary != item.key && IsKeyInRegionRange(range, primary) && checked_primaries.insert(primary).second) {
+        KeyTxnWriteState primary_state;
+        status = InspectKeyTxnWriteState(raw_engine, reader, primary, start_ts, primary_state);
+        if (!status.ok()) {
+          return status;
+        }
+        if (primary_state.commit_ts > 0 || primary_state.rolled_back || primary_state.has_newer_commit) {
+          status = ObserveRollbackKey(tracker, primary_state, region, start_ts);
+          if (!status.ok()) {
+            return status;
+          }
+        }
+        if (primary_state.commit_ts == 0 && seen_keys.find(primary) == seen_keys.end()) {
+          pb::store::LockInfo primary_lock;
+          status = ReadLockForResolution(reader, primary, primary_lock);
+          if (!status.ok()) {
+            return status;
+          }
+          if (primary_lock.lock_ts() == start_ts) {
+            return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS,
+                                 "cannot rollback secondary while in-region primary lock is still uncommitted");
+          }
+          if (!primary_state.rolled_back && !primary_state.has_newer_commit) {
+            extra_missing_lock_primaries.push_back(primary);
+          }
+        }
+      }
+    }
+  }
+
+  // A standalone status check must not manufacture a rollback marker on a
+  // superseded primary and thereby authorize a later secondary rollback.
+  if (tracker.saw_possible_gc && !tracker.saw_committed) {
+    return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "rollback decision may have been reclaimed by GC");
+  }
+
+  if (known_commit_ts_io != nullptr && tracker.saw_committed) {
+    *known_commit_ts_io = tracker.committed_ts;
+  }
+  if (known_rolled_back_io != nullptr && tracker.saw_rolled_back) {
+    *known_rolled_back_io = true;
+  }
+
   std::vector<pb::common::KeyValue> kv_puts_write;
   std::vector<std::string> kv_deletes_lock;
   std::vector<std::string> kv_deletes_data;
 
-  for (const auto &key : keys_to_rollback_without_data) {
-    // delete lock
-    kv_deletes_lock.emplace_back(mvcc::Codec::EncodeKey(key, Constant::kLockVer));
-
-    // add write
-    pb::store::WriteInfo write_info;
-    write_info.set_start_ts(start_ts);
-    write_info.set_op(::dingodb::pb::store::Op::Rollback);
-
-    pb::common::KeyValue kv;
-    kv.set_key(mvcc::Codec::EncodeKey(key, start_ts));
-    kv.set_value(write_info.SerializeAsString());
-    kv_puts_write.emplace_back(kv);
+  for (const auto &item : items) {
+    if (item.delete_lock) {
+      kv_deletes_lock.push_back(mvcc::Codec::EncodeKey(item.key, Constant::kLockVer));
+    }
+    if (tracker.saw_committed || item.state.commit_ts > 0) {
+      continue;  // Transaction committed: remove only stale locks, never delete data or write Rollback.
+    }
+    if (item.delete_data) {
+      kv_deletes_data.push_back(mvcc::Codec::EncodeKey(item.key, start_ts));
+    }
+    if (!item.state.rolled_back) {
+      pb::store::WriteInfo write;
+      write.set_start_ts(start_ts);
+      write.set_op(pb::store::Op::Rollback);
+      auto &kv = kv_puts_write.emplace_back();
+      kv.set_key(mvcc::Codec::EncodeKey(item.key, start_ts));
+      kv.set_value(write.SerializeAsString());
+    }
   }
 
-  for (const auto &key : keys_to_rollback_with_data) {
-    // delete lock
-    kv_deletes_lock.emplace_back(mvcc::Codec::EncodeKey(key, Constant::kLockVer));
-
-    // delete data
-    kv_deletes_data.emplace_back(mvcc::Codec::EncodeKey(key, start_ts));
-
-    // add write
-    pb::store::WriteInfo write_info;
-    write_info.set_start_ts(start_ts);
-    write_info.set_op(::dingodb::pb::store::Op::Rollback);
-
-    pb::common::KeyValue kv;
-    kv.set_key(mvcc::Codec::EncodeKey(key, start_ts));
-    kv.set_value(write_info.SerializeAsString());
-    kv_puts_write.emplace_back(kv);
-  }
-
-  for (const auto &key : keys_miss_lock_to_rollback) {
-    // add write
-    pb::store::WriteInfo write_info;
-    write_info.set_start_ts(start_ts);
-    write_info.set_op(::dingodb::pb::store::Op::Rollback);
-
-    pb::common::KeyValue kv;
-    kv.set_key(mvcc::Codec::EncodeKey(key, start_ts));
-    kv.set_value(write_info.SerializeAsString());
-    kv_puts_write.emplace_back(kv);
+  if (!tracker.saw_committed) {
+    for (const auto &primary : extra_missing_lock_primaries) {
+      pb::store::WriteInfo write;
+      write.set_start_ts(start_ts);
+      write.set_op(pb::store::Op::Rollback);
+      auto &kv = kv_puts_write.emplace_back();
+      kv.set_key(mvcc::Codec::EncodeKey(primary, start_ts));
+      kv.set_value(write.SerializeAsString());
+    }
   }
 
   if (kv_puts_write.empty() && kv_deletes_lock.empty() && kv_deletes_data.empty()) {
@@ -3870,7 +4391,6 @@ butil::Status TxnEngineHelper::DoRollback(RawEnginePtr /*raw_engine*/, std::shar
     return butil::Status::OK();
   }
 
-  // after all mutations is processed, write into raft engine
   pb::raft::TxnRaftRequest txn_raft_request;
   auto *cf_put_delete = txn_raft_request.mutable_multi_cf_put_and_delete();
 
@@ -3907,46 +4427,43 @@ butil::Status TxnEngineHelper::DoRollback(RawEnginePtr /*raw_engine*/, std::shar
     return butil::Status(pb::error::Errno::ERAFT_NOTLEADER, ret.error_str());
   }
 
+  // A superseded prewrite may have no exact decision before this write.
+  // Propagate the Rollback we actually persisted, even for an all-superseded page.
+  if (ret.ok() && known_rolled_back_io != nullptr && !kv_puts_write.empty()) {
+    *known_rolled_back_io = true;
+  }
   return ret;
 }
 
-// MarkRollBackOnMissingLock
-butil::Status TxnEngineHelper::MarkRollBackOnMissingLock(RawEnginePtr /*raw_engine*/,
-                                                         std::shared_ptr<Engine> raft_engine,
-                                                         std::shared_ptr<Context> ctx, std::string primary_key,
-                                                         int64_t start_ts) {
+}  // namespace
+
+// DoRollback
+butil::Status TxnEngineHelper::DoRollback(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
+                                          std::shared_ptr<Context> ctx,
+                                          std::vector<std::string> &keys_to_rollback_with_data,
+                                          std::vector<std::string> &keys_to_rollback_without_data,
+                                          std::vector<std::string> &keys_miss_lock_to_rollback, int64_t start_ts) {
   BvarLatencyGuard bvar_guard(&g_txn_do_rollback_latency);
 
+  DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
+      << "[txn]Rollback start_ts: " << start_ts << ", keys_count_with_data: " << keys_to_rollback_with_data.size()
+      << ", keys_count_without_data: " << keys_to_rollback_without_data.size()
+      << ", keys_miss_lock_to_rollback:" << keys_miss_lock_to_rollback.size();
+
+  return DoRollbackInternal(raw_engine, raft_engine, ctx, keys_to_rollback_with_data, keys_to_rollback_without_data,
+                            keys_miss_lock_to_rollback, start_ts);
+}
+
+// MarkRollBackOnMissingLock
+butil::Status TxnEngineHelper::MarkRollBackOnMissingLock(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
+                                                         std::shared_ptr<Context> ctx, std::string primary_key,
+                                                         int64_t start_ts) {
   DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail) << "[txn]MarkRollBackOnMissingLock start_ts: " << start_ts
                                                         << ", primary_key: " << Helper::StringToHex(primary_key);
 
-  // add write
-  pb::store::WriteInfo write_info;
-  write_info.set_start_ts(start_ts);
-  write_info.set_op(::dingodb::pb::store::Op::Rollback);
-
-  pb::common::KeyValue kv_put;
-  kv_put.set_key(mvcc::Codec::EncodeKey(primary_key, start_ts));
-  kv_put.set_value(write_info.SerializeAsString());
-
-  // after all mutations is processed, write into raft engine
-  pb::raft::TxnRaftRequest txn_raft_request;
-  auto *cf_put_delete = txn_raft_request.mutable_multi_cf_put_and_delete();
-
-  auto *write_puts = cf_put_delete->add_puts_with_cf();
-  write_puts->set_cf_name(Constant::kTxnWriteCF);
-  auto *kv = write_puts->add_kvs();
-  kv->set_key(kv_put.key());
-  kv->set_value(kv_put.value());
-
-  auto ret = raft_engine->Write(ctx, WriteDataBuilder::BuildWrite(txn_raft_request));
-  if (ret.error_code() == EPERM) {
-    DINGO_LOG(ERROR) << "[txn]MarkRollBackOnMissingLock failed, start_ts: " << start_ts
-                     << ", error_code: " << ret.error_code() << ", error_msg: " << ret.error_str();
-    return butil::Status(pb::error::Errno::ERAFT_NOTLEADER, ret.error_str());
-  }
-
-  return ret;
+  std::vector<std::string> empty;
+  std::vector<std::string> missing{std::move(primary_key)};
+  return DoRollback(raw_engine, raft_engine, ctx, empty, empty, missing, start_ts);
 }
 
 bvar::LatencyRecorder g_txn_check_secondary_locks_latency("dingo_txn_check_secondary_locks");
@@ -3959,6 +4476,10 @@ butil::Status TxnEngineHelper::TxnCheckSecondaryLocks(RawEnginePtr raw_engine, s
                                                       std::shared_ptr<Context> ctx, store::RegionPtr region,
                                                       int64_t start_ts, const std::vector<std::string> &keys) {
   BvarLatencyGuard bvar_guard(&g_txn_check_secondary_locks_latency);
+  TxnDecisionGuard decision_guard(ctx->RegionId(), start_ts);
+  if (!decision_guard.Acquired()) {
+    return TxnDecisionGuard::Busy();
+  }
 
   DINGO_LOG_IF(INFO, FLAGS_dingo_log_switch_txn_detail)
       << fmt::format("[txn][region({})] CheckSecondaryLocks, start_ts: {}", ctx->RegionId(), start_ts)
@@ -3979,25 +4500,53 @@ butil::Status TxnEngineHelper::TxnCheckSecondaryLocks(RawEnginePtr raw_engine, s
     return butil::Status(pb::error::Errno::EINTERNAL, "init txn_reader failed");
   }
 
-  std::vector<pb::common::KeyValue> kv_puts_write;
-  std::vector<std::string> kv_deletes_lock;
-
   auto *response = dynamic_cast<pb::store::TxnCheckSecondaryLocksResponse *>(ctx->Response());
   if (response == nullptr) {
     DINGO_LOG(ERROR) << fmt::format("[txn][region({})] CheckSecondaryLocks, start_ts: {}", region->Id(), start_ts)
                      << ", response is nullptr";
     return butil::Status(pb::error::Errno::EINTERNAL, "response is nullptr");
   }
-  auto *error = response->mutable_error();
   auto *txn_result = response->mutable_txn_result();
 
-  for (const auto &key : keys) {
+  for (const auto &key : DeduplicateKeysPreservingOrder(keys)) {
     pb::store::LockInfo lock_info;
-    auto ret = txn_reader.GetLockInfo(key, lock_info);
+    auto ret = ReadLockForResolution(txn_reader, key, lock_info);
     if (!ret.ok()) {
-      DINGO_LOG(FATAL) << fmt::format("[txn][region({})] CheckSecondaryLocks", region->Id())
-                       << ", get lock info failed, key: " << Helper::StringToHex(key) << ", start_ts: " << start_ts
-                       << ", status: " << ret.error_str();
+      return ret;
+    }
+
+    KeyTxnWriteState state;
+    ret = InspectKeyTxnWriteState(raw_engine, txn_reader, key, start_ts, state);
+    if (!ret.ok()) {
+      return ret;
+    }
+
+    if (state.commit_ts > 0) {
+      if (lock_info.lock_ts() == start_ts) {
+        ret = DeleteOrphanLocks(raft_engine, ctx, {key});
+        if (!ret.ok()) {
+          return ret;
+        }
+      }
+      response->clear_locks();
+      response->set_commit_ts(state.commit_ts);
+      return butil::Status::OK();
+    }
+
+    if (state.rolled_back) {
+      if (lock_info.lock_ts() == start_ts) {
+        std::vector<std::string> with_data;
+        std::vector<std::string> without_data;
+        std::vector<std::string> missing;
+        (lock_info.short_value().empty() ? with_data : without_data).push_back(key);
+        ret = DoRollback(raw_engine, raft_engine, ctx, with_data, without_data, missing, start_ts);
+        if (!ret.ok()) {
+          return ret;
+        }
+      }
+      response->clear_locks();
+      response->set_commit_ts(0);
+      return butil::Status::OK();
     }
 
     if (lock_info.lock_ts() == start_ts) {
@@ -4006,146 +4555,447 @@ butil::Status TxnEngineHelper::TxnCheckSecondaryLocks(RawEnginePtr raw_engine, s
         DINGO_LOG(ERROR) << fmt::format("[txn][region({})] CheckSecondaryLocks, start_Ts: {}", region->Id(), start_ts)
                          << ", meet a invalid lock_type, there must BUG in executor, key: " << Helper::StringToHex(key)
                          << ", lock_info: " << lock_info.ShortDebugString();
+        response->clear_locks();
         *txn_result->mutable_locked() = lock_info;
         return butil::Status::OK();
       }
       response->add_locks()->Swap(&lock_info);
       continue;
-    } else {
-      // the lock is not exists, check if it is rollbacked or committed
-      // try to get if there is a rollback to lock_ts
-      pb::store::WriteInfo write_info;
-      auto ret1 = txn_reader.GetRollbackInfo(start_ts, key, write_info);
-      if (!ret1.ok()) {
-        DINGO_LOG(FATAL) << fmt::format("[txn][region({})] CheckSecondaryLocks, ", region->Id())
-                         << ", get rollback info failed, primary_key: " << Helper::StringToHex(key)
-                         << ", start_ts: " << start_ts << ", status: " << ret1.error_str();
-      }
-
-      if (write_info.start_ts() == start_ts) {
-        // rollback, return rollback
-        response->set_commit_ts(0);
-        return butil::Status::OK();
-      }
-
-      // if there is not a rollback to lock_ts, try to get the commit_ts
-      int64_t commit_ts = 0;
-      auto ret2 =
-          txn_reader.GetWriteInfo(start_ts, Constant::kMaxVer, start_ts, key, false, true, true, write_info, commit_ts);
-      if (!ret2.ok()) {
-        DINGO_LOG(FATAL) << fmt::format("[txn][region({})] CheckSecondaryLocks,", region->Id())
-                         << ", get write info failed, secondary_key: " << Helper::StringToHex(key)
-                         << ", lock_ts: " << start_ts << ", status: " << ret2.error_str();
-      }
-
-      if (commit_ts == 0) {
-        auto ret3 = MarkRollBackOnMissingLock(raw_engine, raft_engine, ctx, key, start_ts);
-        if (!ret3.ok()) {
-          DINGO_LOG(ERROR) << fmt::format("[txn][region({})] CheckTxnStatus", region->Id())
-                           << ", MarkRollBackOnMissingLock failed";
-          return butil::Status(pb::error::Errno::EINTERNAL, "MarkRollBackOnMissingLock failed");
-        }
-
-        auto *txn_not_found = txn_result->mutable_txn_not_found();
-        txn_not_found->set_primary_key(key);
-        txn_not_found->set_start_ts(start_ts);
-        DINGO_LOG(WARNING)
-            << fmt::format("[txn][region({})] CheckSecondaryLocks,", region->Id())
-            << ", cannot found the transaction, mark rollback on missing lock, return txn_not_found, secondary_key: "
-            << Helper::StringToHex(key) << ", start_ts: " << start_ts
-            << ", lock_info: " << lock_info.ShortDebugString();
-        return butil::Status::OK();
-      }
-      // commit, return committed
-      response->set_commit_ts(commit_ts);
-      return butil::Status::OK();
     }
+
+    auto ret3 = MarkRollBackOnMissingLock(raw_engine, raft_engine, ctx, key, start_ts);
+    if (!ret3.ok()) {
+      DINGO_LOG(ERROR) << fmt::format("[txn][region({})] CheckSecondaryLocks", region->Id())
+                       << ", MarkRollBackOnMissingLock failed: " << ret3.error_str();
+      return ret3;
+    }
+
+    response->clear_locks();
+    auto *txn_not_found = txn_result->mutable_txn_not_found();
+    txn_not_found->set_primary_key(key);
+    txn_not_found->set_start_ts(start_ts);
+    DINGO_LOG(WARNING)
+        << fmt::format("[txn][region({})] CheckSecondaryLocks,", region->Id())
+        << ", cannot found the transaction, mark rollback on missing lock, return txn_not_found, secondary_key: "
+        << Helper::StringToHex(key) << ", start_ts: " << start_ts << ", lock_info: " << lock_info.ShortDebugString();
+    return butil::Status::OK();
   }
   return butil::Status::OK();
 }
 
 bvar::LatencyRecorder g_txn_resolve_lock_latency("dingo_txn_resolve_lock");
 
+namespace {
+
+// Explicit requests hold their latches in StoreService. For txn_infos the
+// caller acquires the scanned keys first. Never act on a pre-latch LockInfo.
+butil::Status ResolveLockKeys(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
+                              std::shared_ptr<Context> ctx, store::RegionPtr region, int64_t start_ts,
+                              int64_t commit_ts, const std::vector<std::string> &keys,
+                              pb::store::TxnResultInfo *txn_result, int64_t *known_commit_ts_io = nullptr,
+                              bool *known_rolled_back_io = nullptr, bool validate_only = false) {
+  int64_t observed_commit_ts = known_commit_ts_io != nullptr ? *known_commit_ts_io : 0;
+  bool observed_rolled_back = known_rolled_back_io != nullptr ? *known_rolled_back_io : false;
+  if (observed_commit_ts > 0 && observed_rolled_back) {
+    return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "conflicting commit and rollback state");
+  }
+
+  TxnReader reader(raw_engine);
+  auto status = reader.Init();
+  if (!status.ok()) {
+    return status;
+  }
+
+  const auto region_range = region->Range(false);
+  enum class PrimaryState { kLocked, kCommitted, kSuperseded };
+  std::map<std::string, PrimaryState> checked_primaries;
+  std::optional<int64_t> safe_point;
+  // Use only for a missing write when the other key proves this exact (start_ts, commit_ts).
+  // A write newer than start_ts alone is insufficient: it must supersede commit_ts at the GC safe point.
+  auto verify_reclaimed = [&](const std::string &key) -> butil::Status {
+    const auto limit = GetTenantGcSafePoint(region, safe_point);
+    if (limit <= commit_ts) {
+      return butil::Status(pb::error::Errno::EINTERNAL, "cannot verify GC before the safe point advances");
+    }
+    pb::store::WriteInfo successor;
+    int64_t successor_ts = 0;
+    auto ret = reader.GetWriteInfo(commit_ts, limit, 0, key, /*include_rollback=*/false,
+                                   /*include_delete=*/true, /*include_put=*/true, successor, successor_ts);
+    if (!ret.ok()) {
+      return ret;
+    }
+    ret = reader.GetWriteIter()->Status();
+    if (!ret.ok()) {
+      return ret;
+    }
+    if (successor_ts <= commit_ts || successor.start_ts() == 0 || successor.start_ts() >= successor_ts) {
+      return butil::Status(pb::error::Errno::EINTERNAL, "no superseding write at the GC safe point");
+    }
+    std::string value;
+    ret = raw_engine->Reader()->KvGet(Constant::kTxnDataCF, reader.GetSnapshot(), mvcc::Codec::EncodeKey(key, start_ts),
+                                      value);
+    if (ret.error_code() == pb::error::Errno::EKEY_NOT_FOUND) {
+      return butil::Status::OK();
+    }
+    return ret.ok() ? butil::Status(pb::error::Errno::EINTERNAL, "missing write still has transaction data") : ret;
+  };
+
+  std::vector<pb::store::LockInfo> pending;
+  std::vector<std::string> orphan_locks;
+  std::vector<std::string> with_data;
+  std::vector<std::string> without_data;
+  for (const auto &key : DeduplicateKeysPreservingOrder(keys)) {
+    pb::store::LockInfo lock;
+    status = ReadLockForResolution(reader, key, lock);
+    if (!status.ok()) {
+      return status;
+    }
+    if (lock.lock_ts() != start_ts) {
+      // A secondary may have committed or rolled back and lost its lock while we were waiting for latches.
+      KeyTxnWriteState missing;
+      status = InspectKeyTxnWriteState(raw_engine, reader, key, start_ts, missing);
+      if (!status.ok()) {
+        return status;
+      }
+      if (missing.rolled_back) {
+        if (commit_ts > 0 || observed_commit_ts > 0) {
+          return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "resolve conflicts with rolled back key");
+        }
+        observed_rolled_back = true;
+      }
+      if (missing.commit_ts > 0) {
+        if (observed_rolled_back || (commit_ts > 0 && missing.commit_ts != commit_ts) ||
+            (observed_commit_ts > 0 && missing.commit_ts != observed_commit_ts)) {
+          return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "resolve conflicts with committed key");
+        }
+        observed_commit_ts = missing.commit_ts;
+      }
+      continue;
+    }
+    if (lock.lock_type() != pb::store::Op::Put && lock.lock_type() != pb::store::Op::Delete &&
+        lock.lock_type() != pb::store::Op::PutIfAbsent) {
+      *txn_result->mutable_locked() = lock;
+      return butil::Status::OK();
+    }
+
+    if (commit_ts == 0) {
+      (lock.short_value().empty() ? with_data : without_data).push_back(key);
+      continue;
+    }
+
+    // CheckTxnStatus can return the original commit timestamp for an
+    // orphan primary. Do not rewrite an already committed secondary.
+    KeyTxnWriteState state;
+    status = InspectKeyTxnWriteState(raw_engine, reader, key, start_ts, state);
+    if (!status.ok()) {
+      return status;
+    }
+    if (state.rolled_back || (state.commit_ts > 0 && state.commit_ts != commit_ts)) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "resolve conflicts with transaction write");
+    }
+    if (lock.min_commit_ts() > 0 && commit_ts < lock.min_commit_ts()) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "resolve commit_ts < lock.min_commit_ts");
+    }
+    if (state.commit_ts == 0) {
+      status = ValidateAsyncSecondaries(raw_engine, reader, region_range, lock, commit_ts, nullptr);
+      if (!status.ok()) {
+        return status;
+      }
+    }
+    const auto &primary = lock.primary_lock();
+    auto pk = checked_primaries.find(primary);
+    if (primary != key && IsKeyInRegionRange(region_range, primary) && pk == checked_primaries.end()) {
+      KeyTxnWriteState pk_state;
+      status = InspectKeyTxnWriteState(raw_engine, reader, primary, start_ts, pk_state);
+      if (!status.ok()) {
+        return status;
+      }
+      if (pk_state.rolled_back || (pk_state.commit_ts > 0 && pk_state.commit_ts != commit_ts)) {
+        return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS,
+                             "resolve conflicts with in-region primary write state");
+      }
+      if (pk_state.commit_ts > 0) {
+        pk = checked_primaries.emplace(primary, PrimaryState::kCommitted).first;
+      } else {
+        pb::store::LockInfo pk_lock;
+        status = ReadLockForResolution(reader, primary, pk_lock);
+        if (!status.ok()) {
+          return status;
+        }
+        if (pk_lock.lock_ts() != start_ts) {
+          if (!pk_state.has_newer_commit || state.commit_ts != commit_ts) {
+            return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS,
+                                 "cannot commit-resolve secondary when in-region primary lacks commit and lock");
+          }
+          status = verify_reclaimed(primary);
+          if (!status.ok()) {
+            return status;
+          }
+          pk = checked_primaries.emplace(primary, PrimaryState::kSuperseded).first;
+        } else {
+          if (pk_lock.lock_type() == pb::store::Op::Lock) {
+            *txn_result->mutable_locked() = pk_lock;
+            return butil::Status::OK();
+          }
+          if (pk_lock.min_commit_ts() > 0 && commit_ts < pk_lock.min_commit_ts()) {
+            return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS,
+                                 "resolve commit_ts < in-region primary min_commit_ts");
+          }
+          pk = checked_primaries.emplace(primary, PrimaryState::kLocked).first;
+        }
+      }
+    }
+    // Recheck every secondary, even if a previous key already proved the primary was superseded.
+    if (pk != checked_primaries.end() && pk->second == PrimaryState::kSuperseded && state.commit_ts != commit_ts) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "missing primary cannot commit pending secondary");
+    }
+    if (state.commit_ts > 0) {
+      orphan_locks.push_back(key);
+    } else if (pk != checked_primaries.end() && pk->second == PrimaryState::kCommitted && state.has_newer_commit &&
+               lock.lock_type() == pb::store::Op::Put &&
+               (lock.short_value().empty() || commit_ts <= GetTenantGcSafePoint(region, safe_point))) {
+      status = verify_reclaimed(key);
+      if (!status.ok()) {
+        return status;
+      }
+      orphan_locks.push_back(key);
+    } else if (validate_only) {
+      std::string value;
+      status = LoadPendingValue(raw_engine->Reader(), reader.GetSnapshot(), region, lock, commit_ts, safe_point, value);
+      if (!status.ok()) {
+        return status;
+      }
+    } else {
+      pending.push_back(std::move(lock));
+    }
+  }
+
+  if (known_commit_ts_io != nullptr) {
+    *known_commit_ts_io = observed_commit_ts;
+  }
+  if (known_rolled_back_io != nullptr) {
+    *known_rolled_back_io = observed_rolled_back;
+  }
+  if (validate_only) {
+    return butil::Status::OK();
+  }
+  if (commit_ts == 0) {
+    std::vector<std::string> missing;
+    return DoRollbackInternal(raw_engine, raft_engine, ctx, with_data, without_data, missing, start_ts,
+                              known_commit_ts_io != nullptr ? known_commit_ts_io : &observed_commit_ts,
+                              known_rolled_back_io != nullptr ? known_rolled_back_io : &observed_rolled_back);
+  }
+  return TxnEngineHelper::DoTxnCommit(raw_engine, raft_engine, ctx, region, pending, start_ts, commit_ts, orphan_locks,
+                                      reader.GetSnapshot());
+}
+
+}  // namespace
+
 butil::Status TxnEngineHelper::BatchResolveLock(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
                                                 std::shared_ptr<Context> ctx, store::RegionPtr region,
                                                 const std::map<int64_t, int64_t> &txn_infos,
                                                 pb::store::TxnResultInfo *txn_result) {
-  if (txn_infos.empty()) return butil::Status::OK();
-
   for (const auto &[start_ts, commit_ts] : txn_infos) {
-    std::vector<std::string> keys_to_rollback;
-
-    std::vector<pb::store::LockInfo> lock_infos_to_commit;
-    std::vector<std::string> keys_to_rollback_with_data;
-    std::vector<std::string> keys_to_rollback_without_data;
-    std::vector<std::string> keys_miss_lock_to_rollback;
-
-    auto stream = Stream::New(FLAGS_stream_message_max_limit_size);
-    std::vector<pb::store::LockInfo> tmp_lock_infos;
-    bool has_more = false;
-    std::string end_key{};
-    auto ret = ScanLockInfo(stream, raw_engine, start_ts, start_ts + 1, region->Range(false), 0, tmp_lock_infos,
-                            has_more, end_key);
-    if (!ret.ok()) {
-      DINGO_LOG(FATAL) << fmt::format("[txn][region({})] BatchResolveLock, ", region->Id())
-                       << ", get lock info failed, start_ts: " << start_ts << ", status: " << ret.error_str();
+    TxnDecisionGuard decision_guard(ctx->RegionId(), start_ts, commit_ts);
+    if (!decision_guard.Acquired()) {
+      return TxnDecisionGuard::Busy();
     }
-
-    for (const auto &lock_info : tmp_lock_infos) {
-      // if the lock is a pessimistic lock, can't do resolvelock
-      if (lock_info.lock_type() == pb::store::Op::Lock) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] BatchResolveLock,", region->Id())
-                         << ", pessimistic lock, can't do resolvelock, key: " << lock_info.key()
-                         << ", start_ts: " << start_ts << ", lock_info: " << lock_info.ShortDebugString();
-        *txn_result->mutable_locked() = lock_info;
-        return butil::Status::OK();
-      } else if (lock_info.lock_type() != pb::store::Op::Put && lock_info.lock_type() != pb::store::Op::Delete &&
-                 lock_info.lock_type() != pb::store::Op::PutIfAbsent) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] BatchResolveLock,", region->Id())
-                         << ", invalid lock_type, key: " << lock_info.key() << ", start_ts: " << start_ts
-                         << ", lock_info: " << lock_info.ShortDebugString();
-        *txn_result->mutable_locked() = lock_info;
-        return butil::Status::OK();
+    const auto region_range = region->Range(false);
+    bool has_more = false;
+    std::vector<pb::store::LockInfo> locks;
+    std::vector<std::string> keys;
+    // Keep the original lock iterator for the entire pass. A secondary that
+    // commits while we wait for the primary latch must stay in the candidate set.
+    auto stream = Stream::New(FLAGS_max_resolve_count);
+    auto scan_page = [&]() {
+      locks.clear();
+      keys.clear();
+      has_more = false;
+      std::string end_key;
+      auto status = ScanLockInfo(stream, raw_engine, start_ts, start_ts + 1, region_range, 0, locks, has_more, end_key);
+      if (!status.ok()) {
+        return status;
       }
-
-      // prepare to do rollback or commit
-      const std::string &key = lock_info.key();
-      if (commit_ts > 0) {
-        // do commit
-        lock_infos_to_commit.push_back(lock_info);
-      } else {
-        if (lock_info.short_value().empty()) {
-          keys_to_rollback_with_data.push_back(key);
+      if (has_more) {
+        // ScanLockInfo leaves the iterator on the last result, even at the region boundary.
+        if (end_key + '\0' >= region_range.end_key()) {
+          has_more = false;
         } else {
-          keys_to_rollback_without_data.push_back(key);
+          auto cursor = std::static_pointer_cast<TxnScanLockStreamState>(stream->StreamState());
+          cursor->iter->Next();
+          status = cursor->iter->Status();
+          if (!status.ok()) {
+            return status;
+          }
+          has_more = cursor->iter->Valid();
         }
       }
+      for (const auto &lock : locks) {
+        keys.push_back(lock.key());
+      }
+      return butil::Status::OK();
+    };
+
+    auto status = scan_page();
+    if (!status.ok()) {
+      return status;
+    }
+    if (locks.empty()) {
+      continue;
     }
 
-    if (!lock_infos_to_commit.empty()) {
-      auto ret = DoTxnCommit(raw_engine, raft_engine, ctx, region, lock_infos_to_commit, start_ts, commit_ts);
-      if (!ret.ok()) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] BatchResolveLock, ", region->Id())
-                         << ", do txn commit failed, start_ts: " << start_ts << ", status: " << ret.error_str();
-        return ret;
+    const std::string primary = locks.front().primary_lock();
+    const bool local_primary = IsKeyInRegionRange(region_range, primary);
+    int64_t known_commit_ts = 0;
+    bool known_rolled_back = false;
+
+    bool validate_pages = has_more;
+    bool need_exclusive = !local_primary;
+    while (validate_pages) {
+      known_commit_ts = 0;
+      known_rolled_back = false;
+      // Every local secondary commit also latches its primary. Acquire that
+      // latch BEFORE checking any page and hold it through the primary decision.
+      std::unique_ptr<LatchContext> decision_latches;
+      if (local_primary) {
+        status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, ctx->RegionEpoch(), {primary}, primary,
+                                                                    true, start_ts, decision_latches);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+      DEFER(if (decision_latches) { ServiceHelper::LatchesRelease(*decision_latches); });
+
+      RollbackDecisionTracker tracker;
+      TxnReader reader(raw_engine);
+      KeyTxnWriteState pk_state;
+      if (commit_ts == 0) {
+        status = reader.Init();
+        if (!status.ok()) {
+          return status;
+        }
+        if (local_primary) {
+          status = InspectKeyTxnWriteState(raw_engine, reader, primary, start_ts, pk_state);
+          if (!status.ok()) {
+            return status;
+          }
+          if (pk_state.commit_ts > 0 || pk_state.rolled_back || pk_state.has_newer_commit) {
+            status = ObserveRollbackKey(tracker, pk_state, region, start_ts);
+            if (!status.ok()) {
+              return status;
+            }
+          }
+        }
+      }
+      // Validate the entire transaction before writing the first page. Keep
+      // memory bounded by one page, even for transactions with millions of keys.
+      while (!locks.empty()) {
+        for (const auto &lock : locks) {
+          if (lock.primary_lock() != primary) {
+            return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "inconsistent primary during batch resolution");
+          }
+          if (commit_ts == 0) {
+            KeyTxnWriteState state;
+            status = InspectKeyTxnWriteState(raw_engine, reader, lock.key(), start_ts, state);
+            if (!status.ok()) {
+              return status;
+            }
+            status = ObserveRollbackKey(tracker, state, region, start_ts);
+            if (!status.ok()) {
+              return status;
+            }
+          }
+        }
+        if (commit_ts > 0) {
+          status = ResolveLockKeys(raw_engine, raft_engine, ctx, region, start_ts, commit_ts, keys, txn_result,
+                                   &known_commit_ts, &known_rolled_back, /*validate_only=*/true);
+          if (!status.ok() || txn_result->has_locked()) {
+            return status;
+          }
+        }
+        if (!has_more) {
+          break;
+        }
+        status = scan_page();
+        if (!status.ok()) {
+          return status;
+        }
+      }
+      if (commit_ts == 0 && tracker.saw_possible_gc && !tracker.saw_committed) {
+        return butil::Status(pb::error::EILLEGAL_PARAMTETERS, "rollback decision may have been reclaimed by GC");
+      }
+      if (commit_ts == 0) {
+        known_commit_ts = tracker.committed_ts;
+        known_rolled_back = tracker.saw_rolled_back;
+      }
+      // For a remote primary, freeze local decisions before any page writes.
+      // If another operation overlapped this scan, replay the original candidates
+      // once with fresh snapshots under the guard, including locks now gone.
+      validate_pages = false;
+      if (need_exclusive) {
+        status = decision_guard.TryMakeExclusive(validate_pages);
+        if (!status.ok()) {
+          return status;
+        }
+        need_exclusive = false;
+      }
+      if (local_primary) {
+        status = ResolveLockKeys(raw_engine, raft_engine, ctx, region, start_ts, commit_ts, {primary}, txn_result,
+                                 &known_commit_ts, &known_rolled_back);
+        if (!status.ok() || txn_result->has_locked()) {
+          return status;
+        }
+        if (commit_ts == 0 && known_commit_ts == 0 && !pk_state.rolled_back && !pk_state.has_newer_commit) {
+          pb::store::LockInfo pk_lock;
+          status = ReadLockForResolution(reader, primary, pk_lock);
+          if (!status.ok()) {
+            return status;
+          }
+          if (pk_lock.lock_ts() != start_ts) {
+            status = MarkRollBackOnMissingLock(raw_engine, raft_engine, ctx, primary, start_ts);
+            if (!status.ok()) {
+              return status;
+            }
+            known_rolled_back = true;
+          }
+        }
+      }
+      auto cursor = std::dynamic_pointer_cast<TxnScanLockStreamState>(stream->StreamState());
+      if (cursor == nullptr || cursor->iter == nullptr) {
+        return butil::Status(pb::error::EINTERNAL, "missing lock scan iterator");
+      }
+      cursor->iter->Seek(mvcc::Codec::EncodeKey(region_range.start_key(), Constant::kLockVer));
+      status = cursor->iter->Status();
+      if (!status.ok()) {
+        return status;
+      }
+      status = scan_page();
+      if (!status.ok()) {
+        return status;
       }
     }
 
-    if (!keys_to_rollback_with_data.empty() || !keys_to_rollback_without_data.empty()) {
-      for (auto const &key : keys_to_rollback_with_data) {
-        DINGO_LOG(INFO) << fmt::format("[txn][region({})] BatchResolveLock, ", region->Id()) << "primary key:" << key
-                        << ", do rollback with data, start_ts: " << start_ts;
+    while (!locks.empty()) {
+      {
+        std::unique_ptr<LatchContext> page_latches;
+        status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, ctx->RegionEpoch(), keys, primary, true,
+                                                                    start_ts, page_latches);
+        if (!status.ok()) {
+          return status;
+        }
+        DEFER(ServiceHelper::LatchesRelease(*page_latches));
+        status = ResolveLockKeys(raw_engine, raft_engine, ctx, region, start_ts, commit_ts, keys, txn_result,
+                                 &known_commit_ts, &known_rolled_back);
+        if (!status.ok() || txn_result->has_locked()) {
+          return status;
+        }
       }
-      for (auto const &key : keys_to_rollback_without_data) {
-        DINGO_LOG(INFO) << fmt::format("[txn][region({})] BatchResolveLock, ", region->Id()) << "primary key:" << key
-                        << ", do rollback without data, start_ts: " << start_ts;
+      if (!has_more) {
+        break;
       }
-      auto ret = DoRollback(raw_engine, raft_engine, ctx, keys_to_rollback_with_data, keys_to_rollback_without_data,
-                            keys_miss_lock_to_rollback, start_ts);
-      if (!ret.ok()) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] BatchResolveLock, ", region->Id())
-                         << ", rollback failed, start_ts: " << start_ts << ", status: " << ret.error_str();
-        return ret;
+      status = scan_page();
+      if (!status.ok()) {
+        return status;
       }
     }
   }
@@ -4164,172 +5014,36 @@ butil::Status TxnEngineHelper::ResolveLock(RawEnginePtr raw_engine, std::shared_
       << ", keys_size: " << keys.size();
 
   if (BAIDU_UNLIKELY(keys.size() > FLAGS_max_resolve_count)) {
-    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock, start_ts: {}", ctx->RegionId(), start_ts)
-                     << ", region_epoch: " << ctx->RegionEpoch().ShortDebugString() << ", commit_ts: " << commit_ts
-                     << ", keys_size: " << keys.size() << ", keys.size() > FLAGS_max_resolve_count";
     return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "resolve keys.size() > FLAGS_max_resolve_count");
   }
-
   auto region = Server::GetInstance().GetRegion(ctx->RegionId());
   if (region == nullptr) {
-    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                     << ", region is not found, region_id: " << ctx->RegionId();
     return butil::Status(pb::error::Errno::EREGION_NOT_FOUND, "region is not found");
   }
-
-  // if commit_ts = 0, do rollback else do commit
-  // scan lock_cf to search if transaction with start_ts is exists, if exists, do rollback or commit
-  // if not exists, do nothing
-  // create reader and writer
-  TxnReader txn_reader(raw_engine);
-  auto ret_init = txn_reader.Init();
-  if (!ret_init.ok()) {
-    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                     << ", init txn_reader failed, status: " << ret_init.error_str();
-    return butil::Status(pb::error::Errno::EINTERNAL, "init txn_reader failed");
-  }
-
-  std::vector<pb::common::KeyValue> kv_puts_write;
-  std::vector<std::string> kv_deletes_lock;
-
   auto *response = dynamic_cast<pb::store::TxnResolveLockResponse *>(ctx->Response());
   if (response == nullptr) {
-    DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock, start_ts: {}", region->Id(), start_ts)
-                     << ", response is nullptr";
     return butil::Status(pb::error::Errno::EINTERNAL, "response is nullptr");
   }
-  auto *error = response->mutable_error();
   auto *txn_result = response->mutable_txn_result();
-
-  std::vector<std::string> keys_to_rollback;
-
-  std::vector<pb::store::LockInfo> lock_infos_to_commit;
-  std::vector<std::string> keys_to_rollback_with_data;
-  std::vector<std::string> keys_to_rollback_without_data;
-  std::vector<std::string> keys_miss_lock_to_rollback;
-
-  // if keys is not empty, we only do resolve lock for these keys
+  auto valid_timestamps = [](int64_t start, int64_t commit) {
+    return start > 0 && start < Constant::kMaxVer && (commit == 0 || commit > start);
+  };
   if (!keys.empty()) {
-    if (commit_ts < 0) {
-      DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                       << ", commit_ts < 0, region_id: " << ctx->RegionId() << ", start_ts: " << start_ts
-                       << ", commit_ts: " << commit_ts;
-      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "commit_ts < 0");
+    if (!valid_timestamps(start_ts, commit_ts)) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "invalid resolve timestamps");
     }
-
-    if (commit_ts > 0 && commit_ts <= start_ts) {
-      DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                       << ", commit_ts <= start_ts, region_id: " << ctx->RegionId() << ", start_ts: " << start_ts
-                       << ", commit_ts: " << commit_ts;
-      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "commit_ts <= start_ts");
+    TxnDecisionGuard decision_guard(ctx->RegionId(), start_ts, commit_ts);
+    if (!decision_guard.Acquired()) {
+      return TxnDecisionGuard::Busy();
     }
-
-    for (const auto &key : keys) {
-      pb::store::LockInfo lock_info;
-      auto ret = txn_reader.GetLockInfo(key, lock_info);
-      if (!ret.ok()) {
-        DINGO_LOG(FATAL) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                         << ", get lock info failed, key: " << Helper::StringToHex(key) << ", start_ts: " << start_ts
-                         << ", status: " << ret.error_str();
-      }
-
-      // if lock is not exist, nothing to do
-      if (lock_info.primary_lock().empty()) {
-        DINGO_LOG(WARNING) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                           << ", txn_not_found with lock_info empty, key: " << Helper::StringToHex(key)
-                           << ", start_ts: " << start_ts;
-        // txn_result->mutable_txn_not_found()->set_start_ts(start_ts);
-        continue;
-      }
-
-      if (lock_info.lock_ts() != start_ts) {
-        DINGO_LOG(WARNING) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                           << ", txn_not_found with lock_info.lock_ts not equal to start_ts, key: "
-                           << Helper::StringToHex(key) << ", start_ts: " << start_ts
-                           << ", lock_info: " << lock_info.ShortDebugString();
-        // txn_result->mutable_txn_not_found()->set_start_ts(start_ts);
-        continue;
-      }
-
-      // if the lock is a pessimistic lock, can't do resolvelock
-      if (lock_info.lock_type() == pb::store::Op::Lock) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock,", region->Id())
-                         << ", pessimistic lock, can't do resolvelock, key: " << Helper::StringToHex(key)
-                         << ", start_ts: " << start_ts << ", lock_info: " << lock_info.ShortDebugString();
-        *txn_result->mutable_locked() = lock_info;
-        return butil::Status::OK();
-      } else if (lock_info.lock_type() != pb::store::Op::Put && lock_info.lock_type() != pb::store::Op::Delete &&
-                 lock_info.lock_type() != pb::store::Op::PutIfAbsent) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock,", region->Id())
-                         << ", invalid lock_type, key: " << lock_info.key() << ", start_ts: " << start_ts
-                         << ", lock_info: " << lock_info.ShortDebugString();
-        *txn_result->mutable_locked() = lock_info;
-        return butil::Status::OK();
-      }
-
-      // prepare to do rollback or commit
-      if (commit_ts > 0) {
-        // do commit
-        lock_infos_to_commit.push_back(lock_info);
-      } else {
-        // do rollback
-        if (lock_info.short_value().empty()) {
-          keys_to_rollback_with_data.push_back(key);
-        } else {
-          keys_to_rollback_without_data.push_back(key);
-        }
-      }
+    return ResolveLockKeys(raw_engine, raft_engine, ctx, region, start_ts, commit_ts, keys, txn_result);
+  }
+  for (const auto &[start, commit] : txn_infos) {
+    if (!valid_timestamps(start, commit)) {
+      return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "invalid resolve timestamps");
     }
   }
-  // scan for keys to rollback
-  else {
-    for (const auto &[start_ts, commit_ts] : txn_infos) {
-      if (commit_ts < 0) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                         << ", commit_ts < 0, region_id: " << ctx->RegionId() << ", start_ts: " << start_ts
-                         << ", commit_ts: " << commit_ts;
-        return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "commit_ts < 0");
-      }
-
-      if (commit_ts > 0 && commit_ts <= start_ts) {
-        DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock", region->Id())
-                         << ", commit_ts <= start_ts, region_id: " << ctx->RegionId() << ", start_ts: " << start_ts
-                         << ", commit_ts: " << commit_ts;
-        return butil::Status(pb::error::Errno::EILLEGAL_PARAMTETERS, "commit_ts <= start_ts");
-      }
-    }
-    return BatchResolveLock(raw_engine, raft_engine, ctx, region, txn_infos, txn_result);
-
-  }  // end scan lock
-
-  if (!lock_infos_to_commit.empty()) {
-    auto ret = DoTxnCommit(raw_engine, raft_engine, ctx, region, lock_infos_to_commit, start_ts, commit_ts);
-    if (!ret.ok()) {
-      DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock, ", region->Id())
-                       << ", do txn commit failed, start_ts: " << start_ts << ", status: " << ret.error_str();
-      return ret;
-    }
-  }
-
-  if (!keys_to_rollback_with_data.empty() || !keys_to_rollback_without_data.empty()) {
-    for (auto const &key : keys_to_rollback_with_data) {
-      DINGO_LOG(INFO) << fmt::format("[txn][region({})] ResolveLock, ", region->Id()) << "primary key:" << key
-                      << ", do rollback with data, start_ts: " << start_ts;
-    }
-    for (auto const &key : keys_to_rollback_without_data) {
-      DINGO_LOG(INFO) << fmt::format("[txn][region({})] ResolveLock, ", region->Id()) << "primary key:" << key
-                      << ", do rollback without data, start_ts: " << start_ts;
-    }
-    auto ret = DoRollback(raw_engine, raft_engine, ctx, keys_to_rollback_with_data, keys_to_rollback_without_data,
-                          keys_miss_lock_to_rollback, start_ts);
-    if (!ret.ok()) {
-      DINGO_LOG(ERROR) << fmt::format("[txn][region({})] ResolveLock, ", region->Id())
-                       << ", rollback failed, start_ts: " << start_ts << ", status: " << ret.error_str();
-      return ret;
-    }
-  }
-
-  return butil::Status::OK();
+  return BatchResolveLock(raw_engine, raft_engine, ctx, region, txn_infos, txn_result);
 }
 
 bvar::LatencyRecorder g_txn_hearbeat_latency("dingo_txn_heartbeat");
@@ -5208,18 +5922,21 @@ butil::Status TxnEngineHelper::CheckLockForTxnGc(RawEngine::ReaderPtr reader, st
   }
 
   lock_iter->Seek(lock_iter_options.lower_bound);
+  constexpr int64_t kMaxLoggedLocksPerGcScan = 16;
 
   while (lock_iter->Valid()) {
     std::string_view lock_iter_key = lock_iter->Key();
     std::string_view lock_iter_value = lock_iter->Value();
 
     if (lock_iter_value.empty()) {
-      std::string s = fmt::format(
-          "[txn_gc][lock][tenant({})][region({})][type({})][txn] lock info empty. lock_iter_key: {} lock_key : {} "
-          "safe_point_ts : {}",
-          tenant_id, region_id, pb::common::RegionType_Name(type), Helper::StringToHex(lock_iter_key),
-          Helper::StringToHex(lambda_get_raw_key_function(lock_iter_key)), safe_point_ts);
-      DINGO_LOG(ERROR) << s;
+      if (failed_count < kMaxLoggedLocksPerGcScan) {
+        std::string s = fmt::format(
+            "[txn_gc][lock][tenant({})][region({})][type({})][txn] lock info empty. lock_iter_key: {} lock_key : {} "
+            "safe_point_ts : {}",
+            tenant_id, region_id, pb::common::RegionType_Name(type), Helper::StringToHex(lock_iter_key),
+            Helper::StringToHex(lambda_get_raw_key_function(lock_iter_key)), safe_point_ts);
+        DINGO_LOG(ERROR) << s;
+      }
       lambda_add_error_statics_function();
       lock_iter->Next();
       continue;
@@ -5228,14 +5945,16 @@ butil::Status TxnEngineHelper::CheckLockForTxnGc(RawEngine::ReaderPtr reader, st
     pb::store::LockInfo lock_info;
     bool parse_success = lock_info.ParseFromString(std::string(lock_iter_value));
     if (!parse_success) {
-      std::string s = fmt::format(
-          "[txn_gc][lock][tenant({})][region({})][type({})][txn] parse lock info failed, lock_iter_key : {} "
-          "lock_key: "
-          "{} , lock_value : {} safe_point_ts : {}",
-          tenant_id, region_id, pb::common::RegionType_Name(type), Helper::StringToHex(lock_iter_key),
-          Helper::StringToHex(lambda_get_raw_key_function(lock_iter_key)), Helper::StringToHex(lock_iter_value),
-          safe_point_ts);
-      DINGO_LOG(ERROR) << s;
+      if (failed_count < kMaxLoggedLocksPerGcScan) {
+        std::string s = fmt::format(
+            "[txn_gc][lock][tenant({})][region({})][type({})][txn] parse lock info failed, lock_iter_key : {} "
+            "lock_key: "
+            "{} , lock_value : {} safe_point_ts : {}",
+            tenant_id, region_id, pb::common::RegionType_Name(type), Helper::StringToHex(lock_iter_key),
+            Helper::StringToHex(lambda_get_raw_key_function(lock_iter_key)), Helper::StringToHex(lock_iter_value),
+            safe_point_ts);
+        DINGO_LOG(ERROR) << s;
+      }
       lambda_add_error_statics_function();
       lock_iter->Next();
       continue;
@@ -5243,14 +5962,16 @@ butil::Status TxnEngineHelper::CheckLockForTxnGc(RawEngine::ReaderPtr reader, st
 
     int64_t lock_ts = lock_info.lock_ts();
     if (lock_ts <= safe_point_ts) {
-      std::string s = fmt::format(
-          "[txn_gc][lock][tenant({})][region({})][type({})][txn] find lock error. exist lock_ts : {} <= "
-          "safe_point_ts "
-          ": {}, lock_iter_key : {} lock_key: {}  , safe_point_ts : {} lock_value : {}",
-          tenant_id, region_id, pb::common::RegionType_Name(type), lock_ts, safe_point_ts,
-          Helper::StringToHex(lock_iter_key), Helper::StringToHex(lambda_get_raw_key_function(lock_iter_key)),
-          safe_point_ts, lock_info.ShortDebugString());
-      DINGO_LOG(ERROR) << s;
+      if (failed_count < kMaxLoggedLocksPerGcScan) {
+        std::string s = fmt::format(
+            "[txn_gc][lock][tenant({})][region({})][type({})][txn] find lock error. exist lock_ts : {} <= "
+            "safe_point_ts "
+            ": {}, lock_iter_key : {} lock_key: {}  , safe_point_ts : {} lock_value : {}",
+            tenant_id, region_id, pb::common::RegionType_Name(type), lock_ts, safe_point_ts,
+            Helper::StringToHex(lock_iter_key), Helper::StringToHex(lambda_get_raw_key_function(lock_iter_key)),
+            safe_point_ts, lock_info.ShortDebugString());
+        DINGO_LOG(ERROR) << s;
+      }
       lambda_add_error_statics_function();
       lock_iter->Next();
       continue;
@@ -5258,6 +5979,15 @@ butil::Status TxnEngineHelper::CheckLockForTxnGc(RawEngine::ReaderPtr reader, st
 
     lock_iter->Next();
     total_count++;
+  }
+
+  if (failed_count > kMaxLoggedLocksPerGcScan) {
+    DINGO_LOG(ERROR) << fmt::format(
+        "[txn_gc][lock][tenant({})][region({})][type({})][txn] scan lock summary: total_stale_or_invalid={} "
+        "(suppressed {} repetitive lock error logs), start_key: {} end_key: {} safe_point_ts: {}",
+        tenant_id, region_id, pb::common::RegionType_Name(type), failed_count,
+        failed_count - kMaxLoggedLocksPerGcScan, Helper::StringToHex(start_key), Helper::StringToHex(end_key),
+        safe_point_ts);
   }
 
   std::string s = fmt::format(
