@@ -1673,12 +1673,20 @@ void DoTxnPrewriteDocument(StoragePtr storage, google::protobuf::RpcController* 
   // check latches
   std::vector<std::string> keys_for_lock;
   for (const auto& mutation : request->mutations()) {
-    keys_for_lock.push_back(std::to_string(mutation.document().id()));
+    keys_for_lock.push_back(mutation.key());
   }
 
-  LatchContext latch_ctx(region, keys_for_lock);
-  ServiceHelper::LatchesAcquire(latch_ctx, true);
-  DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  std::unique_ptr<LatchContext> latch_ctx;
+  status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, request->context().region_epoch(), keys_for_lock,
+                                                              request->primary_lock(), /*expand_existing_locks=*/false,
+                                                              request->start_ts(), latch_ctx);
+  if (BAIDU_UNLIKELY(!status.ok())) {
+    ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
+    return;
+  }
+  DEFER(ServiceHelper::LatchesRelease(*latch_ctx));
+  DEFER(region->UnlockKeys(keys_for_lock));
 
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
   ctx->SetRegionId(request->context().region_id());
@@ -1726,7 +1734,7 @@ void DoTxnPrewriteDocument(StoragePtr storage, google::protobuf::RpcController* 
   status = storage->TxnPrewrite(ctx, region, mutations, request->primary_lock(), request->start_ts(),
                                 request->lock_ttl(), request->txn_size(), request->try_one_pc(),
                                 request->min_commit_ts(), request->max_commit_ts(), pessimistic_checks,
-                                for_update_ts_checks, lock_extra_datas, secondaries);
+                                for_update_ts_checks, lock_extra_datas, secondaries, request->use_async_commit());
 
   if (!status.ok()) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());

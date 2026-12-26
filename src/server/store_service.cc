@@ -2218,15 +2218,22 @@ void DoTxnPrewrite(StoragePtr storage, google::protobuf::RpcController* controll
     return;
   }
 
-  // check latches
+  // check latches (include in-region primary_lock so split-batch Prewrite serializes with primary status/rollback)
   std::vector<std::string> keys_for_lock;
   for (const auto& mutation : request->mutations()) {
     keys_for_lock.push_back(mutation.key());
   }
 
-  LatchContext latch_ctx(region, keys_for_lock);
-  ServiceHelper::LatchesAcquire(latch_ctx, true);
-  DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  std::unique_ptr<LatchContext> latch_ctx;
+  status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, request->context().region_epoch(), keys_for_lock,
+                                                              request->primary_lock(), /*expand_existing_locks=*/false,
+                                                              request->start_ts(), latch_ctx);
+  if (BAIDU_UNLIKELY(!status.ok())) {
+    ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
+    return;
+  }
+  DEFER(ServiceHelper::LatchesRelease(*latch_ctx));
 
   DEFER(region->UnlockKeys(keys_for_lock));
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
@@ -2269,7 +2276,7 @@ void DoTxnPrewrite(StoragePtr storage, google::protobuf::RpcController* controll
   status = storage->TxnPrewrite(ctx, region, mutations, request->primary_lock(), request->start_ts(),
                                 request->lock_ttl(), request->txn_size(), request->try_one_pc(),
                                 request->min_commit_ts(), request->max_commit_ts(), pessimistic_checks,
-                                for_update_ts_checks, lock_extra_datas, secondaries);
+                                for_update_ts_checks, lock_extra_datas, secondaries, request->use_async_commit());
   if (BAIDU_UNLIKELY(!status.ok())) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
 
@@ -2363,9 +2370,17 @@ void DoTxnCommit(StoragePtr storage, google::protobuf::RpcController* controller
     keys_for_lock.push_back(key);
   }
 
-  LatchContext latch_ctx(region, keys_for_lock);
-  ServiceHelper::LatchesAcquire(latch_ctx, true);
-  DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  std::unique_ptr<LatchContext> latch_ctx;
+  status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, request->context().region_epoch(), keys_for_lock,
+                                                              /*explicit_primary_key=*/"",
+                                                              /*expand_existing_locks=*/true, request->start_ts(),
+                                                              latch_ctx);
+  if (BAIDU_UNLIKELY(!status.ok())) {
+    ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
+    return;
+  }
+  DEFER(ServiceHelper::LatchesRelease(*latch_ctx));
 
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
   ctx->SetRegionId(region_id);
@@ -2477,12 +2492,17 @@ void DoTxnCheckTxnStatus(StoragePtr storage, google::protobuf::RpcController* co
   }
 
   // check latches
-  std::vector<std::string> keys_for_lock;
-  keys_for_lock.push_back(request->primary_key());
-
-  LatchContext latch_ctx(region, keys_for_lock);
-  ServiceHelper::LatchesAcquire(latch_ctx, true);
-  DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  std::vector<std::string> keys_for_lock{request->primary_key()};
+  std::unique_ptr<LatchContext> latch_ctx;
+  status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, request->context().region_epoch(), keys_for_lock,
+                                                              request->primary_key(), /*expand_existing_locks=*/true,
+                                                              request->lock_ts(), latch_ctx);
+  if (BAIDU_UNLIKELY(!status.ok())) {
+    ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
+    return;
+  }
+  DEFER(ServiceHelper::LatchesRelease(*latch_ctx));
 
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
   ctx->SetRegionId(region_id);
@@ -2585,9 +2605,17 @@ void DoTxnCheckSecondaryLocks(StoragePtr storage, google::protobuf::RpcControlle
     keys_for_lock.push_back(key);
   }
 
-  LatchContext latch_ctx(region, keys_for_lock);
-  ServiceHelper::LatchesAcquire(latch_ctx, true);
-  DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  std::unique_ptr<LatchContext> latch_ctx;
+  status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, request->context().region_epoch(), keys_for_lock,
+                                                              /*explicit_primary_key=*/"",
+                                                              /*expand_existing_locks=*/true, request->start_ts(),
+                                                              latch_ctx);
+  if (BAIDU_UNLIKELY(!status.ok())) {
+    ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
+    return;
+  }
+  DEFER(ServiceHelper::LatchesRelease(*latch_ctx));
 
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
   ctx->SetRegionId(region_id);
@@ -2685,15 +2713,25 @@ void DoTxnResolveLock(StoragePtr storage, google::protobuf::RpcController* contr
     return;
   }
 
-  // check latches
+  // check latches (for explicit keys; txn_infos acquires per-page latches inside BatchResolveLock)
   std::vector<std::string> keys_for_lock;
   for (const auto& key : request->keys()) {
     keys_for_lock.push_back(key);
   }
 
-  LatchContext latch_ctx(region, keys_for_lock);
-  ServiceHelper::LatchesAcquire(latch_ctx, true);
-  DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  std::unique_ptr<LatchContext> latch_ctx;
+  if (!keys_for_lock.empty()) {
+    status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, request->context().region_epoch(),
+                                                                keys_for_lock, /*explicit_primary_key=*/"",
+                                                                /*expand_existing_locks=*/true, request->start_ts(),
+                                                                latch_ctx);
+    if (BAIDU_UNLIKELY(!status.ok())) {
+      ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+      ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
+      return;
+    }
+  }
+  DEFER(if (latch_ctx != nullptr) { ServiceHelper::LatchesRelease(*latch_ctx); });
 
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
   ctx->SetRegionId(region_id);
@@ -2717,6 +2755,7 @@ void DoTxnResolveLock(StoragePtr storage, google::protobuf::RpcController* contr
   status = storage->TxnResolveLock(ctx, request->start_ts(), request->commit_ts(), keys, txn_infos);
   if (BAIDU_UNLIKELY(!status.ok())) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
 
     if (!is_sync) done->Run();
     return;
@@ -2925,9 +2964,17 @@ void DoTxnBatchRollback(StoragePtr storage, google::protobuf::RpcController* con
     keys_for_lock.push_back(key);
   }
 
-  LatchContext latch_ctx(region, keys_for_lock);
-  ServiceHelper::LatchesAcquire(latch_ctx, true);
-  DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  std::unique_ptr<LatchContext> latch_ctx;
+  status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, request->context().region_epoch(), keys_for_lock,
+                                                              /*explicit_primary_key=*/"",
+                                                              /*expand_existing_locks=*/true, request->start_ts(),
+                                                              latch_ctx);
+  if (BAIDU_UNLIKELY(!status.ok())) {
+    ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
+    return;
+  }
+  DEFER(ServiceHelper::LatchesRelease(*latch_ctx));
 
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
   ctx->SetRegionId(region_id);

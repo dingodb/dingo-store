@@ -14,12 +14,15 @@
 
 #include "server/service_helper.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "butil/status.h"
 #include "common/helper.h"
@@ -28,7 +31,9 @@
 #include "fmt/core.h"
 #include "gflags/gflags.h"
 #include "google/protobuf/util/json_util.h"
+#include "mvcc/codec.h"
 #include "proto/error.pb.h"
+#include "proto/store.pb.h"
 #include "server/server.h"
 #include "vector/codec.h"
 
@@ -440,6 +445,132 @@ void ServiceHelper::LatchesAcquire(LatchContext& latch_ctx, bool is_txn) {
 void ServiceHelper::LatchesRelease(LatchContext& latch_ctx) {
   store::RegionPtr region = latch_ctx.GetRegion();
   region->LatchesRelease(latch_ctx.GetLock(), latch_ctx.Cid());
+}
+
+butil::Status ServiceHelper::AcquireLatchesWithInRegionPrimaries(store::RegionPtr region,
+                                                                 const pb::common::RegionEpoch& req_epoch,
+                                                                 const std::vector<std::string>& base_keys,
+                                                                 const std::string& explicit_primary_key,
+                                                                 bool expand_existing_locks, int64_t expected_start_ts,
+                                                                 std::unique_ptr<LatchContext>& latch_ctx_out) {
+  auto store_engine = Server::GetInstance().GetEngine(region->GetStoreEngineType());
+  auto raw_engine = store_engine != nullptr ? store_engine->GetRawEngine(region->GetRawEngineType()) : nullptr;
+
+  std::vector<std::string> unique_base_keys = base_keys;
+  std::sort(unique_base_keys.begin(), unique_base_keys.end());
+  unique_base_keys.erase(std::unique(unique_base_keys.begin(), unique_base_keys.end()), unique_base_keys.end());
+
+  auto collect_keys = [&](std::vector<std::string>& out_keys) -> butil::Status {
+    const auto region_range = region->Range(false);
+    auto in_region = [&](const std::string& k) {
+      return !k.empty() && k >= region_range.start_key() && k < region_range.end_key();
+    };
+
+    out_keys = unique_base_keys;
+    if (in_region(explicit_primary_key)) {
+      out_keys.push_back(explicit_primary_key);
+    }
+
+    if (expand_existing_locks && raw_engine != nullptr && !unique_base_keys.empty()) {
+      auto snapshot = raw_engine->GetSnapshot();
+      if (snapshot == nullptr) {
+        return butil::Status(pb::error::EINTERNAL, "failed to get snapshot for latch expansion");
+      }
+      auto reader = raw_engine->Reader();
+      std::vector<std::string> discovered_primaries;
+      auto inspect_lock_key = [&](const std::string& key, bool record_primary) -> butil::Status {
+        std::string lock_value;
+        auto st =
+            reader->KvGet(Constant::kTxnLockCF, snapshot, mvcc::Codec::EncodeKey(key, Constant::kLockVer), lock_value);
+        if (st.error_code() == pb::error::EKEY_NOT_FOUND) {
+          return butil::Status::OK();
+        }
+        if (!st.ok()) {
+          return st;
+        }
+        pb::store::LockInfo lock_info;
+        if (!lock_info.ParseFromString(lock_value) || lock_info.lock_ts() != expected_start_ts) {
+          return butil::Status::OK();
+        }
+        if (record_primary && in_region(lock_info.primary_lock())) {
+          out_keys.push_back(lock_info.primary_lock());
+          discovered_primaries.push_back(lock_info.primary_lock());
+        }
+        if (lock_info.use_async_commit() && lock_info.key() == lock_info.primary_lock()) {
+          for (const auto& sec : lock_info.secondaries()) {
+            if (in_region(sec)) {
+              out_keys.push_back(sec);
+            }
+          }
+        }
+        return butil::Status::OK();
+      };
+
+      for (const auto& key : unique_base_keys) {
+        auto st = inspect_lock_key(key, /*record_primary=*/true);
+        if (!st.ok()) {
+          return st;
+        }
+      }
+      std::sort(discovered_primaries.begin(), discovered_primaries.end());
+      discovered_primaries.erase(std::unique(discovered_primaries.begin(), discovered_primaries.end()),
+                                 discovered_primaries.end());
+      for (const auto& pk : discovered_primaries) {
+        if (!std::binary_search(unique_base_keys.begin(), unique_base_keys.end(), pk)) {
+          auto st = inspect_lock_key(pk, /*record_primary=*/false);
+          if (!st.ok()) {
+            return st;
+          }
+        }
+      }
+    }
+
+    std::sort(out_keys.begin(), out_keys.end());
+    out_keys.erase(std::unique(out_keys.begin(), out_keys.end()), out_keys.end());
+    return butil::Status::OK();
+  };
+
+  std::vector<std::string> desired_keys;
+  auto status = collect_keys(desired_keys);
+  if (!status.ok()) {
+    return status;
+  }
+
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    auto ctx = std::make_unique<LatchContext>(region, desired_keys);
+    ServiceHelper::LatchesAcquire(*ctx, true);
+
+    status = ServiceHelper::ValidateRegionEpoch(req_epoch, region);
+    if (!status.ok()) {
+      ServiceHelper::LatchesRelease(*ctx);
+      return status;
+    }
+
+    if (!expand_existing_locks) {
+      latch_ctx_out = std::move(ctx);
+      return butil::Status::OK();
+    }
+
+    std::vector<std::string> post_latch_keys;
+    status = collect_keys(post_latch_keys);
+    if (!status.ok()) {
+      ServiceHelper::LatchesRelease(*ctx);
+      return status;
+    }
+    if (std::includes(desired_keys.begin(), desired_keys.end(), post_latch_keys.begin(), post_latch_keys.end())) {
+      latch_ctx_out = std::move(ctx);
+      return butil::Status::OK();
+    }
+
+    ServiceHelper::LatchesRelease(*ctx);
+    desired_keys.insert(desired_keys.end(), post_latch_keys.begin(), post_latch_keys.end());
+    std::sort(desired_keys.begin(), desired_keys.end());
+    desired_keys.erase(std::unique(desired_keys.begin(), desired_keys.end()), desired_keys.end());
+  }
+
+  // Never proceed with a primary that was not verified under the acquired latches.
+  // The Java SDK retries EREGION_UNAVAILABLE with backoff.
+  return butil::Status(pb::error::EREGION_UNAVAILABLE, "transaction latch keys kept changing, retry request");
 }
 
 void ServiceHelper::DumpRequest(const std::string& name, const google::protobuf::Message* request) {

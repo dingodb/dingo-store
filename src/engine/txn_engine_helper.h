@@ -154,7 +154,8 @@ class TxnEngineHelper {
   static butil::Status DoTxnCommit(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
                                    std::shared_ptr<Context> ctx, store::RegionPtr region,
                                    const std::vector<pb::store::LockInfo> &lock_infos, int64_t start_ts,
-                                   int64_t commit_ts);
+                                   int64_t commit_ts, const std::vector<std::string> &orphan_locks,
+                                   const SnapshotPtr &snapshot);
 
   static butil::Status DoRollback(RawEnginePtr raw_engine, std::shared_ptr<Engine> raft_engine,
                                   std::shared_ptr<Context> ctx, std::vector<std::string> &keys_to_rollback_with_data,
@@ -186,7 +187,7 @@ class TxnEngineHelper {
                                 const std::vector<int64_t> &pessimistic_checks,
                                 const std::map<int64_t, int64_t> &for_update_ts_checks,
                                 const std::map<int64_t, std::string> &lock_extra_datas,
-                                const std::vector<std::string> &secondaries);
+                                const std::vector<std::string> &secondaries, bool async_commit_requested = false);
 
   static butil::Status Commit(RawEnginePtr raw_engine, std::shared_ptr<Engine> engine, std::shared_ptr<Context> ctx,
                               store::RegionPtr region, int64_t start_ts, int64_t commit_ts,
@@ -348,7 +349,7 @@ class TxnEngineHelper {
       int64_t &final_min_commit_ts);
 
   static void FallbackTo1PCLocks(
-      std::vector<pb::common::KeyValue> &kv_puts_lock,
+      std::vector<pb::common::KeyValue> &kv_puts_lock, std::vector<pb::common::KeyValue> &kv_puts_data,
       std::vector<std::tuple<std::string, std::string, pb::store::LockInfo, bool>> &locks_for_1pc);
 
   static butil::Status OnePCommit(
