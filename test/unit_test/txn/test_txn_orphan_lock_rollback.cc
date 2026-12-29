@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -98,13 +99,97 @@ class OrphanTestEngine : public RocksRawEngine {
 class CountingMonoEngine : public MonoStoreEngine {
  public:
   using MonoStoreEngine::MonoStoreEngine;
+
+  class HookedTxnWriter : public MonoStoreEngine::TxnWriter {
+   public:
+    HookedTxnWriter(RawEnginePtr raw_engine, MonoStoreEnginePtr mono_engine, CountingMonoEngine* owner)
+        : MonoStoreEngine::TxnWriter(raw_engine, mono_engine), owner_(owner) {}
+
+    butil::Status TxnPessimisticRollback(std::shared_ptr<Context> ctx, store::RegionPtr region, int64_t start_ts,
+                                         int64_t for_update_ts, const std::vector<std::string>& keys) override {
+      Fire(owner_->before_pessimistic_rollback);
+      return MonoStoreEngine::TxnWriter::TxnPessimisticRollback(ctx, region, start_ts, for_update_ts, keys);
+    }
+
+    butil::Status TxnBatchRollback(std::shared_ptr<Context> ctx, int64_t start_ts,
+                                   const std::vector<std::string>& keys) override {
+      Fire(owner_->before_batch_rollback);
+      return MonoStoreEngine::TxnWriter::TxnBatchRollback(ctx, start_ts, keys);
+    }
+
+    butil::Status TxnPrewrite(std::shared_ptr<Context> ctx, store::RegionPtr region,
+                              const std::vector<pb::store::Mutation>& mutations, const std::string& primary_lock,
+                              int64_t start_ts, int64_t lock_ttl, int64_t txn_size, bool try_one_pc,
+                              int64_t min_commit_ts, int64_t max_commit_ts,
+                              const std::vector<int64_t>& pessimistic_checks,
+                              const std::map<int64_t, int64_t>& for_update_ts_checks,
+                              const std::map<int64_t, std::string>& lock_extra_datas,
+                              const std::vector<std::string>& secondaries, bool use_async_commit) override {
+      Fire(owner_->before_prewrite);
+      return MonoStoreEngine::TxnWriter::TxnPrewrite(
+          ctx, region, mutations, primary_lock, start_ts, lock_ttl, txn_size, try_one_pc, min_commit_ts, max_commit_ts,
+          pessimistic_checks, for_update_ts_checks, lock_extra_datas, secondaries, use_async_commit);
+    }
+
+    butil::Status TxnCommit(std::shared_ptr<Context> ctx, store::RegionPtr region, int64_t start_ts, int64_t commit_ts,
+                            const std::vector<std::string>& keys) override {
+      Fire(owner_->before_commit);
+      return MonoStoreEngine::TxnWriter::TxnCommit(ctx, region, start_ts, commit_ts, keys);
+    }
+
+    butil::Status TxnCheckTxnStatus(std::shared_ptr<Context> ctx, const std::string& primary_key, int64_t lock_ts,
+                                    int64_t caller_start_ts, int64_t current_ts, bool force_sync_commit,
+                                    bool rollback_if_not_exist) override {
+      Fire(owner_->before_check_txn_status);
+      return MonoStoreEngine::TxnWriter::TxnCheckTxnStatus(ctx, primary_key, lock_ts, caller_start_ts, current_ts,
+                                                           force_sync_commit, rollback_if_not_exist);
+    }
+
+    butil::Status TxnCheckSecondaryLocks(std::shared_ptr<Context> ctx, store::RegionPtr region, int64_t start_ts,
+                                         const std::vector<std::string>& keys) override {
+      Fire(owner_->before_check_secondary_locks);
+      return MonoStoreEngine::TxnWriter::TxnCheckSecondaryLocks(ctx, region, start_ts, keys);
+    }
+
+    butil::Status TxnResolveLock(std::shared_ptr<Context> ctx, int64_t start_ts, int64_t commit_ts,
+                                 const std::vector<std::string>& keys,
+                                 const std::map<int64_t, int64_t>& txn_infos) override {
+      Fire(owner_->before_resolve_lock);
+      return MonoStoreEngine::TxnWriter::TxnResolveLock(ctx, start_ts, commit_ts, keys, txn_infos);
+    }
+
+   private:
+    static void Fire(const std::function<void()>& callback) {
+      auto before = callback;
+      if (before) before();
+    }
+
+    CountingMonoEngine* owner_;
+  };
+
+  Engine::TxnWriterPtr NewTxnWriter(pb::common::RawEngine type) override {
+    return std::make_shared<HookedTxnWriter>(GetRawEngine(type), GetSelfPtr(), this);
+  }
+
   butil::Status Write(std::shared_ptr<Context> ctx, std::shared_ptr<WriteData> data) override {
     ++writes;
     auto before = before_write;
     if (before) before();
-    return MonoStoreEngine::Write(ctx, data);
+    auto status = MonoStoreEngine::Write(ctx, data);
+    auto after = after_write;
+    if (after) after();
+    return status;
   }
+
+  std::function<void()> before_pessimistic_rollback;
+  std::function<void()> before_batch_rollback;
+  std::function<void()> before_prewrite;
+  std::function<void()> before_commit;
+  std::function<void()> before_check_txn_status;
+  std::function<void()> before_check_secondary_locks;
+  std::function<void()> before_resolve_lock;
   std::function<void()> before_write;
+  std::function<void()> after_write;
   std::atomic<int> writes{0};
 };
 
@@ -214,7 +299,15 @@ class TxnOrphanLockBugTest : public testing::Test {
   }
 
   void TearDown() override {
+    mono_engine_->before_pessimistic_rollback = nullptr;
+    mono_engine_->before_batch_rollback = nullptr;
+    mono_engine_->before_prewrite = nullptr;
+    mono_engine_->before_commit = nullptr;
+    mono_engine_->before_check_txn_status = nullptr;
+    mono_engine_->before_check_secondary_locks = nullptr;
+    mono_engine_->before_resolve_lock = nullptr;
     mono_engine_->before_write = nullptr;
+    mono_engine_->after_write = nullptr;
     raw_engine_->before_snapshot = nullptr;
     raw_engine_->after_snapshot = nullptr;
     CleanRegionCFs();
@@ -224,6 +317,7 @@ class TxnOrphanLockBugTest : public testing::Test {
   }
 
   void CleanRegionCFs() {
+    Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager()->ClearAll();
     pb::common::Range range;
     range.set_start_key(mvcc::Codec::EncodeKey(Helper::HexToString("74000000000001c590"), Constant::kMaxVer));
     range.set_end_key(mvcc::Codec::EncodeKey(Helper::HexToString("74000000000001c591"), 0));
@@ -250,6 +344,76 @@ class TxnOrphanLockBugTest : public testing::Test {
     cond.Wait();
     EXPECT_FALSE(controller.Failed()) << controller.ErrorText();
     return response;
+  }
+
+  enum class RegionChange { kNone, kEpoch, kState };
+
+  template <typename Callback>
+  auto CallReadOnlyWithRegionChange(RegionChange change, std::function<void()>& hook, Callback callback) {
+    const auto before = Dump();
+    const auto original_epoch = region_->Epoch();
+    const auto original_range = region_->Range(false);
+    const auto writes_before = mono_engine_->writes.load();
+    int hook_calls = 0;
+    hook = [&] {
+      ++hook_calls;
+      if (change == RegionChange::kEpoch) {
+        region_->SetEpochVersionAndRange(original_epoch.version() + 1, original_range);
+      } else if (change == RegionChange::kState) {
+        region_->SetState(pb::common::StoreRegionState::TOMBSTONE);
+      }
+    };
+    auto response = callback();
+    hook = nullptr;
+    region_->SetState(pb::common::StoreRegionState::NORMAL);
+    region_->SetEpochVersionAndRange(original_epoch.version(), original_range);
+
+    EXPECT_EQ(hook_calls, 1);
+    const auto expected = change == RegionChange::kNone    ? pb::error::OK
+                          : change == RegionChange::kEpoch ? pb::error::EREGION_VERSION
+                                                           : pb::error::EREGION_TOMBSTONE;
+    EXPECT_EQ(response.error().errcode(), expected) << response.ShortDebugString();
+    if (change == RegionChange::kEpoch) {
+      EXPECT_TRUE(response.error().has_store_region_info()) << response.ShortDebugString();
+      EXPECT_EQ(response.error().store_region_info().region_id(), kTestRegionId);
+      EXPECT_EQ(response.error().store_region_info().current_region_epoch().version(), original_epoch.version() + 1);
+    }
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    const auto after = Dump();
+    EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+    return response;
+  }
+
+  template <typename Callback>
+  auto CallAfterWriteWithRegionChange(RegionChange change, Callback callback) {
+    const auto original_epoch = region_->Epoch();
+    const auto original_range = region_->Range(false);
+    const auto writes_before = mono_engine_->writes.load();
+    int hook_calls = 0;
+    mono_engine_->after_write = [&] {
+      ++hook_calls;
+      if (change == RegionChange::kEpoch) {
+        region_->SetEpochVersionAndRange(original_epoch.version() + 1, original_range);
+      } else if (change == RegionChange::kState) {
+        region_->SetState(pb::common::StoreRegionState::TOMBSTONE);
+      }
+    };
+    auto response = callback();
+    mono_engine_->after_write = nullptr;
+    region_->SetState(pb::common::StoreRegionState::NORMAL);
+    region_->SetEpochVersionAndRange(original_epoch.version(), original_range);
+
+    EXPECT_EQ(hook_calls, 1);
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before + 1);
+    EXPECT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+    return response;
+  }
+
+  static std::string DumpCfContent(pb::store::TxnDumpResponse content) {
+    content.clear_response_info();
+    content.clear_error();
+    content.clear_txn_result();
+    return content.SerializeAsString();
   }
 
   pb::store::TxnDumpResponse Dump() {
@@ -295,8 +459,66 @@ class TxnOrphanLockBugTest : public testing::Test {
       mutation->set_value(std::string(inline_secondaries && key != keys_.front() ? 32 : 512, key.back()));
     }
     auto response = Call(&StoreServiceImpl::TxnPrewrite, request);
+    ASSERT_EQ(response.error().errcode(), pb::error::OK) << request.ShortDebugString()
+                                                         << response.ShortDebugString();
+    ASSERT_EQ(response.txn_result_size(), 0) << response.ShortDebugString();
+  }
+
+  void PrewriteDelete(bool remote_primary) {
+    pb::store::TxnPrewriteRequest request;
+    request.set_primary_lock(remote_primary ? region_->Range(false).end_key() : keys_.front());
+    request.set_start_ts(kStartTs);
+    request.set_lock_ttl(kLockTtlMs);
+    request.set_txn_size(remote_primary ? 2 : 1);
+    request.set_try_one_pc(false);
+    auto* mutation = request.add_mutations();
+    mutation->set_op(pb::store::Op::Delete);
+    mutation->set_key(keys_.front());
+    auto response = Call(&StoreServiceImpl::TxnPrewrite, request);
     ASSERT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
     ASSERT_EQ(response.txn_result_size(), 0) << response.ShortDebugString();
+  }
+
+  void PrepareReclaimedDelete(bool remote_primary, bool with_committed_sibling = false) {
+    ASSERT_NO_FATAL_FAILURE(PrewriteDelete(remote_primary));
+    if (with_committed_sibling) {
+      pb::store::TxnPrewriteRequest sibling;
+      sibling.set_primary_lock(remote_primary ? region_->Range(false).end_key() : keys_.front());
+      sibling.set_start_ts(kStartTs);
+      sibling.set_lock_ttl(kLockTtlMs);
+      sibling.set_txn_size(remote_primary ? 3 : 2);
+      sibling.set_try_one_pc(false);
+      auto* mutation = sibling.add_mutations();
+      mutation->set_op(pb::store::Op::Put);
+      mutation->set_key(keys_[1]);
+      mutation->set_value(std::string(512, keys_[1].back()));
+      auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, sibling);
+      ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+      ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+    }
+    pb::common::KeyValue stale_lock;
+    stale_lock.set_key(mvcc::Codec::EncodeKey(keys_.front(), Constant::kLockVer));
+    ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_lock.key(), *stale_lock.mutable_value()).ok());
+    pb::common::KeyValue sibling_stale_lock;
+    if (with_committed_sibling) {
+      sibling_stale_lock.set_key(mvcc::Codec::EncodeKey(keys_[1], Constant::kLockVer));
+      ASSERT_TRUE(raw_engine_->Reader()
+                      ->KvGet(Constant::kTxnLockCF, sibling_stale_lock.key(), *sibling_stale_lock.mutable_value())
+                      .ok());
+    }
+    pb::store::TxnCommitRequest commit;
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    commit.add_keys(keys_.front());
+    if (with_committed_sibling) commit.add_keys(keys_[1]);
+    auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+    ASSERT_EQ(committed.txn_result().ByteSizeLong(), 0);
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_lock).ok());
+    if (with_committed_sibling) {
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, sibling_stale_lock).ok());
+    }
+    ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_.front()));
   }
 
   // Reinsert the original optimistic 2PC locks after commit to simulate historical
@@ -349,8 +571,55 @@ class TxnOrphanLockBugTest : public testing::Test {
     return Call(&StoreServiceImpl::TxnResolveLock, request);
   }
 
+  pb::store::TxnPrewriteRequest MakeOptimisticRemotePrewrite(const std::vector<std::string>& keys) {
+    pb::store::TxnPrewriteRequest request;
+    request.set_primary_lock(region_->Range(false).end_key());
+    request.set_start_ts(kStartTs);
+    request.set_lock_ttl(kLockTtlMs);
+    request.set_txn_size(keys.size() + 1);
+    request.set_try_one_pc(false);
+    for (const auto& key : keys) {
+      auto* mutation = request.add_mutations();
+      mutation->set_op(pb::store::Op::Put);
+      mutation->set_key(key);
+      mutation->set_value(std::string(512, key.back()));
+    }
+    return request;
+  }
+
+  enum class RollbackEntrypoint { kResolve, kBatchRollback, kBatchSinglePage, kBatchMultiPage };
+  std::string last_rollback_error;
+
+  int RollbackThrough(RollbackEntrypoint entrypoint) {
+    if (entrypoint == RollbackEntrypoint::kBatchSinglePage ||
+        entrypoint == RollbackEntrypoint::kBatchMultiPage) {
+      const auto old_limit = FLAGS_stream_message_max_limit_size;
+      FLAGS_stream_message_max_limit_size =
+          entrypoint == RollbackEntrypoint::kBatchMultiPage ? 1 : 100;
+      auto response = BatchResolve(0);
+      FLAGS_stream_message_max_limit_size = old_limit;
+      last_rollback_error = response.ShortDebugString();
+      return response.error().errcode();
+    }
+    if (entrypoint == RollbackEntrypoint::kResolve) {
+      pb::store::TxnResolveLockRequest request;
+      request.set_start_ts(kStartTs);
+      request.set_commit_ts(0);
+      for (const auto& key : keys_) request.add_keys(key);
+      auto response = Call(&StoreServiceImpl::TxnResolveLock, request);
+      last_rollback_error = response.ShortDebugString();
+      return response.error().errcode();
+    }
+    pb::store::TxnBatchRollbackRequest request;
+    request.set_start_ts(kStartTs);
+    for (const auto& key : keys_) request.add_keys(key);
+    auto response = Call(&StoreServiceImpl::TxnBatchRollback, request);
+    last_rollback_error = response.ShortDebugString();
+    return response.error().errcode();
+  }
+
   void PrepareInlineSecondary(pb::common::KeyValue& saved_lock, bool commit_secondary, bool pessimistic = false) {
-    keys_.resize(2);
+    ResizeKeys(2);
     ASSERT_NO_FATAL_FAILURE(Prewrite(/*inline_secondaries=*/true, pessimistic));
     saved_lock.set_key(mvcc::Codec::EncodeKey(keys_[1], Constant::kLockVer));
     ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, saved_lock.key(), *saved_lock.mutable_value()).ok());
@@ -463,6 +732,11 @@ class TxnOrphanLockBugTest : public testing::Test {
   store::RegionPtr region_;
   const std::string prefix_ = Helper::HexToString("74000000000001c590");
   std::vector<std::string> keys_{prefix_ + "1", prefix_ + "2", prefix_ + "3", prefix_ + "4"};
+
+  void ResizeKeys(size_t count) {
+    keys_ = {prefix_ + "1", prefix_ + "2", prefix_ + "3", prefix_ + "4"};
+    keys_.resize(count);
+  }
 };
 
 TEST_F(TxnOrphanLockBugTest, CommittedMutationStopsMixedPrewriteInEitherOrder) {
@@ -565,6 +839,238 @@ TEST_F(TxnOrphanLockBugTest, ResolveChecksAsyncSecondaryMinCommitTsBeforeWriting
   ASSERT_EQ(dump.lock_keys_size(), keys_.size());
   ASSERT_EQ(dump.data_keys_size(), keys_.size());
   CheckPagedResolveAndRetry(kCommitTs);
+}
+
+TEST_F(TxnOrphanLockBugTest, AsyncSecondaryCommitAndResolveHonorPrimaryRollbackDecision) {
+  ResizeKeys(3);
+  for (bool use_resolve : {false, true}) {
+    if (use_resolve) CleanRegionCFs();
+
+    // The primary records both secondaries, but only C was prewritten. A real
+    // CheckSecondaryLocks RPC persists the exact rollback decision for S.
+    auto prewrite = MakeAsyncPrewrite(keys_);
+    prewrite.mutable_mutations()->RemoveLast();
+    auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+    ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+    ASSERT_EQ(prewritten.txn_result_size(), 0);
+    ASSERT_GT(prewritten.min_commit_ts(), kStartTs);
+    const int64_t commit_ts = prewritten.min_commit_ts();
+
+    pb::store::TxnCheckSecondaryLocksRequest check;
+    check.set_start_ts(kStartTs);
+    check.add_keys(keys_[2]);
+    auto checked = Call(&StoreServiceImpl::TxnCheckSecondaryLocks, check);
+    ASSERT_EQ(checked.error().errcode(), pb::error::OK) << checked.ShortDebugString();
+    ASSERT_EQ(checked.locks_size(), 0);
+    EXPECT_EQ(checked.commit_ts(), 0);
+    EXPECT_TRUE(checked.txn_result().has_txn_not_found());
+
+    const auto before = Dump();
+    ASSERT_EQ(before.lock_keys_size(), 2);
+    ASSERT_EQ(before.data_keys_size(), 2);
+    ASSERT_EQ(before.write_keys_size(), 1);
+    ASSERT_EQ(before.write_keys(0).key(), keys_[2]);
+    ASSERT_EQ(before.write_values(0).write_info().op(), pb::store::Op::Rollback);
+    const auto writes_before = mono_engine_->writes.load();
+
+    if (use_resolve) {
+      pb::store::TxnResolveLockRequest resolve;
+      resolve.set_start_ts(kStartTs);
+      resolve.set_commit_ts(commit_ts);
+      resolve.add_keys(keys_[1]);
+      auto resolved = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+      EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+    } else {
+      pb::store::TxnCommitRequest commit;
+      commit.set_start_ts(kStartTs);
+      commit.set_commit_ts(commit_ts);
+      commit.add_keys(keys_[1]);
+      auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+      ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+      ASSERT_TRUE(committed.txn_result().has_write_conflict()) << committed.ShortDebugString();
+      EXPECT_EQ(committed.txn_result().write_conflict().reason(), pb::store::WriteConflict::SelfRolledBack);
+      EXPECT_EQ(committed.txn_result().write_conflict().key(), keys_[2]);
+    }
+
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    const auto after = Dump();
+    EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+    ASSERT_EQ(after.write_keys_size(), 1);
+    EXPECT_EQ(after.write_keys(0).key(), keys_[2]);
+    EXPECT_EQ(after.write_values(0).write_info().op(), pb::store::Op::Rollback);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, AsyncPrimaryCommitAndResolveFailAfterSecondaryRollbackGc) {
+  ResizeKeys(2);
+  for (bool use_resolve : {false, true}) {
+    if (use_resolve) CleanRegionCFs();
+
+    auto prewrite = MakeAsyncPrewrite(keys_);
+    prewrite.mutable_mutations()->RemoveLast();
+    auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+    ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+    ASSERT_EQ(prewritten.txn_result_size(), 0);
+    ASSERT_GT(prewritten.min_commit_ts(), kStartTs);
+    const int64_t commit_ts = prewritten.min_commit_ts();
+
+    pb::store::TxnCheckSecondaryLocksRequest check;
+    check.set_start_ts(kStartTs);
+    check.add_keys(keys_[1]);
+    auto checked = Call(&StoreServiceImpl::TxnCheckSecondaryLocks, check);
+    ASSERT_EQ(checked.error().errcode(), pb::error::OK) << checked.ShortDebugString();
+    ASSERT_TRUE(checked.txn_result().has_txn_not_found());
+    const auto rollback_key = mvcc::Codec::EncodeKey(keys_[1], kStartTs);
+    std::string value;
+    ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnWriteCF, rollback_key, value).ok());
+
+    ASSERT_NO_FATAL_FAILURE(RunGc());
+    ASSERT_EQ(raw_engine_->Reader()->KvGet(Constant::kTxnWriteCF, rollback_key, value).error_code(),
+              pb::error::EKEY_NOT_FOUND);
+    const auto before = Dump();
+    ASSERT_EQ(before.lock_keys_size(), 1);
+    ASSERT_EQ(before.lock_keys(0).key(), keys_[0]);
+    ASSERT_EQ(before.data_keys_size(), 1);
+    ASSERT_EQ(before.data_keys(0).key(), keys_[0]);
+    ASSERT_EQ(before.write_keys_size(), 0);
+    const auto writes_before = mono_engine_->writes.load();
+
+    if (use_resolve) {
+      pb::store::TxnResolveLockRequest resolve;
+      resolve.set_start_ts(kStartTs);
+      resolve.set_commit_ts(commit_ts);
+      resolve.add_keys(keys_[0]);
+      auto resolved = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+      EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+    } else {
+      pb::store::TxnCommitRequest commit;
+      commit.set_start_ts(kStartTs);
+      commit.set_commit_ts(commit_ts);
+      commit.add_keys(keys_[0]);
+      auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+      EXPECT_EQ(committed.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << committed.ShortDebugString();
+    }
+
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    const auto after = Dump();
+    EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+    ASSERT_EQ(after.lock_keys_size(), 1);
+    EXPECT_EQ(after.lock_keys(0).key(), keys_[0]);
+    ASSERT_EQ(after.data_keys_size(), 1);
+    EXPECT_EQ(after.data_keys(0).key(), keys_[0]);
+    EXPECT_EQ(after.write_keys_size(), 0);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, AsyncPrimaryCommitAndResolveRejectMissingOrReplacementSecondary) {
+  ResizeKeys(2);
+  for (bool replacement : {false, true}) {
+    for (bool use_resolve : {false, true}) {
+      if (replacement || use_resolve) CleanRegionCFs();
+
+      auto prewrite = MakeAsyncPrewrite(keys_);
+      prewrite.mutable_mutations()->RemoveLast();
+      auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+      ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+      ASSERT_EQ(prewritten.txn_result_size(), 0);
+      ASSERT_GT(prewritten.min_commit_ts(), kStartTs);
+      const int64_t commit_ts = prewritten.min_commit_ts();
+
+      if (replacement) {
+        pb::store::LockInfo lock;
+        lock.set_key(keys_[1]);
+        lock.set_primary_lock(keys_[0]);
+        lock.set_lock_ts(kNewStartTs);
+        lock.set_lock_type(pb::store::Op::Put);
+        lock.set_short_value("replacement transaction");
+        pb::common::KeyValue kv;
+        kv.set_key(mvcc::Codec::EncodeKey(keys_[1], Constant::kLockVer));
+        kv.set_value(lock.SerializeAsString());
+        ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, kv).ok());
+      }
+
+      const auto before = Dump();
+      ASSERT_EQ(before.lock_keys_size(), replacement ? 2 : 1);
+      ASSERT_EQ(before.data_keys_size(), 1);
+      ASSERT_EQ(before.write_keys_size(), 0);
+      const auto writes_before = mono_engine_->writes.load();
+
+      if (use_resolve) {
+        pb::store::TxnResolveLockRequest resolve;
+        resolve.set_start_ts(kStartTs);
+        resolve.set_commit_ts(commit_ts);
+        resolve.add_keys(keys_[0]);
+        auto resolved = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+        EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+      } else {
+        pb::store::TxnCommitRequest commit;
+        commit.set_start_ts(kStartTs);
+        commit.set_commit_ts(commit_ts);
+        commit.add_keys(keys_[0]);
+        auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+        EXPECT_EQ(committed.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << committed.ShortDebugString();
+      }
+
+      EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+      EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, AsyncPrimaryCommitAndResolveRejectPessimisticSecondaryLock) {
+  ResizeKeys(2);
+  for (bool use_resolve : {false, true}) {
+    if (use_resolve) CleanRegionCFs();
+
+    auto prewrite = MakeAsyncPrewrite(keys_);
+    prewrite.mutable_mutations()->RemoveLast();
+    auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+    ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+    ASSERT_EQ(prewritten.txn_result_size(), 0);
+    const int64_t commit_ts = prewritten.min_commit_ts();
+
+    pb::store::TxnPessimisticLockRequest acquire;
+    acquire.set_primary_lock(keys_[0]);
+    acquire.set_start_ts(kStartTs);
+    acquire.set_lock_ttl(kLockTtlMs);
+    acquire.set_for_update_ts(kStartTs + 1);
+    auto* mutation = acquire.add_mutations();
+    mutation->set_op(pb::store::Op::Lock);
+    mutation->set_key(keys_[1]);
+    auto locked = Call(&StoreServiceImpl::TxnPessimisticLock, acquire);
+    ASSERT_EQ(locked.error().errcode(), pb::error::OK) << locked.ShortDebugString();
+    ASSERT_EQ(locked.txn_result_size(), 0);
+
+    std::string lock_value;
+    ASSERT_TRUE(raw_engine_->Reader()
+                    ->KvGet(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(keys_[1], Constant::kLockVer), lock_value)
+                    .ok());
+    pb::store::LockInfo secondary_lock;
+    ASSERT_TRUE(secondary_lock.ParseFromString(lock_value));
+    ASSERT_EQ(secondary_lock.lock_ts(), kStartTs);
+    ASSERT_EQ(secondary_lock.lock_type(), pb::store::Op::Lock);
+
+    const auto before = Dump();
+    const auto writes_before = mono_engine_->writes.load();
+    if (use_resolve) {
+      pb::store::TxnResolveLockRequest resolve;
+      resolve.set_start_ts(kStartTs);
+      resolve.set_commit_ts(commit_ts);
+      resolve.add_keys(keys_[0]);
+      auto resolved = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+      EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+    } else {
+      pb::store::TxnCommitRequest commit;
+      commit.set_start_ts(kStartTs);
+      commit.set_commit_ts(commit_ts);
+      commit.add_keys(keys_[0]);
+      auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+      EXPECT_EQ(committed.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << committed.ShortDebugString();
+    }
+
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+  }
 }
 
 TEST_F(TxnOrphanLockBugTest, SecondaryCommitsBetweenLockScanAndPrimaryLatch) {
@@ -700,24 +1206,265 @@ TEST_F(TxnOrphanLockBugTest, StaleBatchRollbackProtectsAllPagesAndIsIdempotent) 
   CheckPagedResolveAndRetry(0);
 }
 
-TEST_F(TxnOrphanLockBugTest, ExplicitRollbackAndResolveProtectCommittedKeys) {
+TEST_F(TxnOrphanLockBugTest, ExplicitRollbackRejectsCommitAndResolveStillCleansStaleLocks) {
   ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks(keys_));
-  pb::store::TxnResolveLockRequest resolve;
-  resolve.set_start_ts(kStartTs);
-  resolve.set_commit_ts(0);
-  resolve.add_keys(keys_[0]);
-  resolve.add_keys(keys_[1]);
-  ASSERT_EQ(Call(&StoreServiceImpl::TxnResolveLock, resolve).error().errcode(), pb::error::OK);
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
   pb::store::TxnBatchRollbackRequest rollback;
   rollback.set_start_ts(kStartTs);
   rollback.add_keys(keys_[2]);
   rollback.add_keys(keys_[3]);
-  ASSERT_EQ(Call(&StoreServiceImpl::TxnBatchRollback, rollback).error().errcode(), pb::error::OK);
+  auto rejected = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+  ASSERT_EQ(rejected.error().errcode(), pb::error::EILLEGAL_PARAMTETERS);
+  EXPECT_EQ(rejected.error().errmsg(), "cannot rollback already committed transaction");
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+
+  // ResolveLock(commit_ts=0) retains its existing exact-commit cleanup semantics.
+  pb::store::TxnResolveLockRequest resolve;
+  resolve.set_start_ts(kStartTs);
+  resolve.set_commit_ts(0);
+  for (const auto& key : keys_) resolve.add_keys(key);
+  ASSERT_EQ(Call(&StoreServiceImpl::TxnResolveLock, resolve).error().errcode(), pb::error::OK);
   CheckCommittedRows();
 }
 
+TEST_F(TxnOrphanLockBugTest, DirectRollbackRejectsCommittedPrimaryWithPendingSiblingWithoutMutation) {
+  ResizeKeys(2);
+  for (bool residual_lock : {false, true}) {
+    CleanRegionCFs();
+    ASSERT_NO_FATAL_FAILURE(Prewrite());
+    pb::common::KeyValue primary_lock;
+    primary_lock.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
+    ASSERT_TRUE(
+        raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, primary_lock.key(), *primary_lock.mutable_value()).ok());
+    pb::store::TxnCommitRequest commit;
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    commit.add_keys(keys_[0]);
+    auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+    if (residual_lock) {
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, primary_lock).ok());
+    }
+
+    const auto before = Dump();
+    const auto writes_before = mono_engine_->writes.load();
+    pb::store::TxnBatchRollbackRequest rollback;
+    rollback.set_start_ts(kStartTs);
+    for (bool pending_first : {false, true}) {
+      rollback.clear_keys();
+      rollback.add_keys(keys_[pending_first ? 1 : 0]);
+      rollback.add_keys(keys_[pending_first ? 0 : 1]);
+      auto response = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+      ASSERT_EQ(response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << response.ShortDebugString();
+      EXPECT_EQ(response.error().errmsg(), "cannot rollback already committed transaction");
+      EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+      const auto after = Dump();
+      EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+      ASSERT_EQ(after.write_keys_size(), 1);
+      EXPECT_EQ(after.write_values(0).write_info().op(), pb::store::Op::Put);
+      EXPECT_EQ(after.lock_keys_size(), residual_lock ? 2 : 1);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, DirectRollbackStillAbortsUncommittedRemotePrimaryTransaction) {
+  ResizeKeys(2);
+  ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
+  pb::store::TxnBatchRollbackRequest rollback;
+  rollback.set_start_ts(kStartTs);
+  for (const auto& key : keys_) rollback.add_keys(key);
+  auto response = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+  ASSERT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  EXPECT_EQ(dump.data_keys_size(), 0);
+  ASSERT_EQ(dump.write_keys_size(), keys_.size());
+  for (const auto& write : dump.write_values()) {
+    EXPECT_EQ(write.write_info().op(), pb::store::Op::Rollback);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, DirectRollbackMissingDecisionBelowSafePointFailsClosed) {
+  ResizeKeys(1);
+  auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+  const auto tenant = region_->Definition().tenant_id();
+  manager->SetGcFlagAndSafePointTs({{tenant, kReadTs}}, false);
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+  pb::store::TxnBatchRollbackRequest rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.add_keys(keys_[0]);
+  auto rejected = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+  ASSERT_EQ(rejected.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << rejected.ShortDebugString();
+  EXPECT_EQ(rejected.error().errmsg(), "rollback decision may have been reclaimed by GC");
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+
+  manager->SetGcFlagAndSafePointTs({{tenant, kStartTs}}, false);
+  auto allowed = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+  ASSERT_EQ(allowed.error().errcode(), pb::error::OK) << allowed.ShortDebugString();
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before + 1);
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  EXPECT_EQ(dump.data_keys_size(), 0);
+  ASSERT_EQ(dump.write_keys_size(), 1);
+  EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Rollback);
+}
+
+TEST_F(TxnOrphanLockBugTest, PessimisticRollbackRejectsCommittedPrimaryWithoutMutation) {
+  ResizeKeys(1);
+  ASSERT_NO_FATAL_FAILURE(Prewrite(false, /*pessimistic=*/true));
+  pb::store::TxnCommitRequest commit;
+  commit.set_start_ts(kStartTs);
+  commit.set_commit_ts(kCommitTs);
+  commit.add_keys(keys_[0]);
+  auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+  ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+  ASSERT_EQ(Dump().lock_keys_size(), 0);
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+
+  pb::store::TxnPessimisticRollbackRequest rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.set_for_update_ts(kStartTs + 1);
+  rollback.add_keys(keys_[0]);
+  auto response = Call(&StoreServiceImpl::TxnPessimisticRollback, rollback);
+  ASSERT_EQ(response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << response.ShortDebugString();
+  EXPECT_EQ(response.error().errmsg(), "cannot rollback already committed transaction");
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+}
+
+TEST_F(TxnOrphanLockBugTest, PessimisticRollbackSecondaryRejectsCommittedPrimaryAndPreservesStatementRollback) {
+  ResizeKeys(2);
+  pb::common::KeyValue residual_lock;
+  mono_engine_->before_prewrite = [&] {
+    residual_lock.set_key(mvcc::Codec::EncodeKey(keys_[1], Constant::kLockVer));
+    EXPECT_TRUE(raw_engine_->Reader()
+                    ->KvGet(Constant::kTxnLockCF, residual_lock.key(), *residual_lock.mutable_value())
+                    .ok());
+  };
+  ASSERT_NO_FATAL_FAILURE(Prewrite(false, /*pessimistic=*/true));
+  mono_engine_->before_prewrite = nullptr;
+  ASSERT_FALSE(residual_lock.value().empty());
+  pb::store::LockInfo pure_lock;
+  ASSERT_TRUE(pure_lock.ParseFromString(residual_lock.value()));
+  ASSERT_EQ(pure_lock.lock_type(), pb::store::Op::Lock);
+
+  pb::store::TxnCommitRequest commit;
+  commit.set_start_ts(kStartTs);
+  commit.set_commit_ts(kCommitTs);
+  commit.add_keys(keys_[0]);
+  auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+  ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+  ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, residual_lock).ok());
+
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+  pb::store::TxnPessimisticRollbackRequest rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.set_for_update_ts(kStartTs + 1);
+  rollback.add_keys(keys_[1]);
+  auto rejected = Call(&StoreServiceImpl::TxnPessimisticRollback, rollback);
+  EXPECT_EQ(rejected.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << rejected.ShortDebugString();
+  EXPECT_EQ(rejected.error().errmsg(), "cannot rollback already committed transaction");
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+
+  // A secondary statement rollback remains valid while its primary is only locked.
+  CleanRegionCFs();
+  pb::store::TxnPessimisticLockRequest acquire;
+  acquire.set_primary_lock(keys_[0]);
+  acquire.set_start_ts(kStartTs);
+  acquire.set_lock_ttl(kLockTtlMs);
+  acquire.set_for_update_ts(kStartTs + 1);
+  for (const auto& key : keys_) {
+    auto* mutation = acquire.add_mutations();
+    mutation->set_op(pb::store::Op::Lock);
+    mutation->set_key(key);
+  }
+  auto locked = Call(&StoreServiceImpl::TxnPessimisticLock, acquire);
+  ASSERT_EQ(locked.error().errcode(), pb::error::OK) << locked.ShortDebugString();
+  auto allowed = Call(&StoreServiceImpl::TxnPessimisticRollback, rollback);
+  ASSERT_EQ(allowed.error().errcode(), pb::error::OK) << allowed.ShortDebugString();
+  EXPECT_EQ(allowed.txn_result_size(), 0);
+  auto dump = Dump();
+  ASSERT_EQ(dump.lock_keys_size(), 1);
+  EXPECT_EQ(dump.lock_keys(0).key(), keys_[0]);
+  EXPECT_EQ(dump.write_keys_size(), 0);
+}
+
+TEST_F(TxnOrphanLockBugTest, PessimisticRollbackPureLockCleanupIsUnchangedBelowSafePoint) {
+  ResizeKeys(1);
+  pb::store::TxnPessimisticLockRequest acquire;
+  acquire.set_primary_lock(keys_[0]);
+  acquire.set_start_ts(kStartTs);
+  acquire.set_lock_ttl(kLockTtlMs);
+  acquire.set_for_update_ts(kStartTs + 1);
+  auto* mutation = acquire.add_mutations();
+  mutation->set_op(pb::store::Op::Lock);
+  mutation->set_key(keys_[0]);
+  auto locked = Call(&StoreServiceImpl::TxnPessimisticLock, acquire);
+  ASSERT_EQ(locked.error().errcode(), pb::error::OK) << locked.ShortDebugString();
+  ASSERT_EQ(locked.txn_result_size(), 0);
+  auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+  manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+
+  pb::store::TxnPessimisticRollbackRequest rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.set_for_update_ts(kStartTs + 1);
+  rollback.add_keys(keys_[0]);
+  auto response = Call(&StoreServiceImpl::TxnPessimisticRollback, rollback);
+  ASSERT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+  EXPECT_EQ(response.txn_result_size(), 0);
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  EXPECT_EQ(dump.data_keys_size(), 0);
+  EXPECT_EQ(dump.write_keys_size(), 0);
+}
+
+TEST_F(TxnOrphanLockBugTest, PessimisticRollbackMissingDecisionBelowSafePointFailsClosed) {
+  ResizeKeys(1);
+  auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+  const auto tenant = region_->Definition().tenant_id();
+  manager->SetGcFlagAndSafePointTs({{tenant, kReadTs}}, false);
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+  pb::store::TxnPessimisticRollbackRequest rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.set_for_update_ts(kStartTs + 1);
+  rollback.add_keys(keys_[0]);
+  auto rejected = Call(&StoreServiceImpl::TxnPessimisticRollback, rollback);
+  ASSERT_EQ(rejected.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << rejected.ShortDebugString();
+  EXPECT_EQ(rejected.error().errmsg(), "rollback decision may have been reclaimed by GC");
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+
+  manager->SetGcFlagAndSafePointTs({{tenant, kStartTs}}, false);
+  auto allowed = Call(&StoreServiceImpl::TxnPessimisticRollback, rollback);
+  ASSERT_EQ(allowed.error().errcode(), pb::error::OK) << allowed.ShortDebugString();
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+
+  manager->SetGcFlagAndSafePointTs({{tenant, kReadTs}}, false);
+  pb::store::WriteInfo rollback_write;
+  rollback_write.set_start_ts(kStartTs);
+  rollback_write.set_op(pb::store::Op::Rollback);
+  pb::common::KeyValue kv;
+  kv.set_key(mvcc::Codec::EncodeKey(keys_[0], kStartTs));
+  kv.set_value(rollback_write.SerializeAsString());
+  ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, kv).ok());
+  const auto with_rollback = Dump();
+  auto exact_rollback = Call(&StoreServiceImpl::TxnPessimisticRollback, rollback);
+  ASSERT_EQ(exact_rollback.error().errcode(), pb::error::OK) << exact_rollback.ShortDebugString();
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(with_rollback));
+}
+
 TEST_F(TxnOrphanLockBugTest, ExpiredUncommittedPrimaryStillRollsBack) {
-  keys_.resize(1);
+  ResizeKeys(1);
   ASSERT_NO_FATAL_FAILURE(Prewrite());
   auto status = CheckExpiredPrimary();
   ASSERT_EQ(status.error().errcode(), pb::error::OK);
@@ -731,7 +1478,7 @@ TEST_F(TxnOrphanLockBugTest, ExpiredUncommittedPrimaryStillRollsBack) {
 }
 
 TEST_F(TxnOrphanLockBugTest, MissingCommittedDataPreservesLockAndWrite) {
-  keys_.resize(1);
+  ResizeKeys(1);
   ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks(keys_));
   ASSERT_TRUE(raw_engine_->Writer()->KvDelete(Constant::kTxnDataCF, mvcc::Codec::EncodeKey(keys_[0], kStartTs)).ok());
   EXPECT_NE(CheckExpiredPrimary().error().errcode(), pb::error::OK);
@@ -743,7 +1490,7 @@ TEST_F(TxnOrphanLockBugTest, MissingCommittedDataPreservesLockAndWrite) {
 }
 
 TEST_F(TxnOrphanLockBugTest, ContradictoryCommitAndRollbackPreserveAllRecords) {
-  keys_.resize(1);
+  ResizeKeys(1);
   ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks(keys_));
   pb::store::WriteInfo rollback;
   rollback.set_start_ts(kStartTs);
@@ -815,7 +1562,7 @@ TEST_F(TxnOrphanLockBugTest, StaleRollbackAfterPrimaryCleanupPreservesPendingSec
 }
 
 TEST_F(TxnOrphanLockBugTest, ResolveDoesNotDeleteAReplacementLock) {
-  keys_.resize(1);
+  ResizeKeys(1);
   ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks(keys_));
   pb::store::LockInfo replacement;
   replacement.set_key(keys_.front());
@@ -839,7 +1586,7 @@ TEST_F(TxnOrphanLockBugTest, ResolveDoesNotDeleteAReplacementLock) {
 }
 
 TEST_F(TxnOrphanLockBugTest, ResolveRejectsMissingPrewriteData) {
-  keys_.resize(1);
+  ResizeKeys(1);
   ASSERT_NO_FATAL_FAILURE(Prewrite());
   ASSERT_TRUE(raw_engine_->Writer()->KvDelete(Constant::kTxnDataCF, mvcc::Codec::EncodeKey(keys_[0], kStartTs)).ok());
   EXPECT_NE(BatchResolve(kCommitTs).error().errcode(), pb::error::OK);
@@ -1056,7 +1803,7 @@ TEST_F(TxnOrphanLockBugTest, AsyncCommitSecondaryBatchPreservesFlagMinCommitTsAn
 
 TEST_F(TxnOrphanLockBugTest, DelayedSplitBatchPrewriteBlockedAfterPrimaryRollbackOrCommit) {
   // 1. Primary expires and rolls back; delayed secondary Prewrite batch must NOT create orphan locks.
-  keys_.resize(2);
+  ResizeKeys(2);
   {
     pb::store::TxnPrewriteRequest pk_only;
     pk_only.set_primary_lock(keys_[0]);
@@ -1135,7 +1882,7 @@ TEST_F(TxnOrphanLockBugTest, DelayedSplitBatchPrewriteBlockedAfterPrimaryRollbac
 }
 
 TEST_F(TxnOrphanLockBugTest, CommitWithOrphanLockCleansLockOnlyAndRejectsConflictingDuplicateCommitTs) {
-  keys_.resize(1);
+  ResizeKeys(1);
   ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks(keys_));
 
   // Conflicting commit_ts must NOT write a second write_cf Put pointing to the same data_cf(key, kStartTs).
@@ -1229,7 +1976,7 @@ TEST_F(TxnOrphanLockBugTest, PessimisticInlineLockCannotRecreateDeletedPutAfterG
 }
 
 TEST_F(TxnOrphanLockBugTest, FirstSmallPutBelowSafePointCommitsAndReleasesPendingValue) {
-  keys_.resize(2);
+  ResizeKeys(2);
   for (const bool pessimistic : {false, true}) {
     CleanRegionCFs();
     auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
@@ -1256,7 +2003,7 @@ TEST_F(TxnOrphanLockBugTest, FirstSmallPutBelowSafePointCommitsAndReleasesPendin
 }
 
 TEST_F(TxnOrphanLockBugTest, PendingSmallPutBelowSafePointCanResolveOrRollback) {
-  keys_.resize(2);
+  ResizeKeys(2);
   for (const auto commit_ts : {kCommitTs, int64_t{0}}) {
     CleanRegionCFs();
     ASSERT_NO_FATAL_FAILURE(Prewrite(/*inline_secondaries=*/true));
@@ -1305,14 +2052,14 @@ TEST_F(TxnOrphanLockBugTest, ResolveCommittedSecondariesAfterPrimaryGc) {
 }
 
 TEST_F(TxnOrphanLockBugTest, PrimaryGcDoesNotAuthorizePendingSecondary) {
-  ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks({keys_[0], keys_[1]}));
+  ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks({keys_[0]}));
   ASSERT_EQ(CheckExpiredPrimary().commit_ts(), kCommitTs);
   ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_[0]));
   EXPECT_NE(BatchResolve(kCommitTs).error().errcode(), pb::error::OK);
   auto dump = Dump();
   EXPECT_EQ(dump.lock_keys_size(), 3);
   EXPECT_EQ(dump.data_keys_size(), 4);
-  EXPECT_EQ(dump.write_keys_size(), 2);
+  EXPECT_EQ(dump.write_keys_size(), 1);
 }
 
 TEST_F(TxnOrphanLockBugTest, ResolvePreservesSecondaryWithUnexplainedData) {
@@ -1397,7 +2144,7 @@ TEST_F(TxnOrphanLockBugTest, FailedPrimaryOverwrittenBeforeGcDoesNotBlockSeconda
 }
 
 TEST_F(TxnOrphanLockBugTest, ExactRollbackOverridesLiveAndAsyncPrimaryLocks) {
-  keys_.resize(1);
+  ResizeKeys(1);
   ASSERT_NO_FATAL_FAILURE(Prewrite());
   pb::common::KeyValue kv;
   kv.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
@@ -1448,7 +2195,7 @@ TEST_F(TxnOrphanLockBugTest, MixedCommitAndOrphanCleanupUseOneWrite) {
 }
 
 TEST_F(TxnOrphanLockBugTest, ExactPageEndsAtRegionBound) {
-  keys_.resize(2);
+  ResizeKeys(2);
   auto range = region_->Range(false);
   range.set_end_key(keys_.back() + '\0');
   region_->SetEpochVersionAndRange(region_->Epoch().version() + 1, range);
@@ -1502,7 +2249,7 @@ TEST_F(TxnOrphanLockBugTest, LatchExpansionExhaustionRequiresRetry) {
 }
 
 TEST_F(TxnOrphanLockBugTest, SmallPutConcurrentCommitDuringPagedValidateUsesConsistentSnapshot) {
-  keys_.resize(3);
+  ResizeKeys(3);
   pb::store::TxnPrewriteRequest prewrite;
   prewrite.set_primary_lock(region_->Range(false).end_key());  // Out-of-region primary.
   prewrite.set_start_ts(kStartTs);
@@ -1550,7 +2297,7 @@ TEST_F(TxnOrphanLockBugTest, SmallPutConcurrentCommitDuringPagedValidateUsesCons
 }
 
 TEST_F(TxnOrphanLockBugTest, PagedRollbackRejectsPossibleGcOrCommitConflictBeforeWritingFirstPage) {
-  keys_.resize(3);
+  ResizeKeys(3);
   pb::store::TxnPrewriteRequest prewrite;
   prewrite.set_primary_lock(region_->Range(false).end_key());
   prewrite.set_start_ts(kStartTs);
@@ -1615,7 +2362,7 @@ TEST_F(TxnOrphanLockBugTest, PagedRollbackRejectsPossibleGcOrCommitConflictBefor
 }
 
 TEST_F(TxnOrphanLockBugTest, RemotePrimaryPagedResolveKeepsOriginalCandidateSetWhenLocksVanish) {
-  keys_.resize(3);
+  ResizeKeys(3);
   // 1. Commit-resolve (commit_ts > 0): Page 2 key rolls back and loses its lock right after validate_only snapshot.
   ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
   {
@@ -1688,7 +2435,7 @@ TEST_F(TxnOrphanLockBugTest, RemotePrimaryPagedResolveKeepsOriginalCandidateSetW
 }
 
 TEST_F(TxnOrphanLockBugTest, RemotePrimaryLastPageCommitStopsRollbackBeforeFirstWrite) {
-  keys_.resize(3);
+  ResizeKeys(3);
   ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
   const auto writes_before = mono_engine_->writes.load();
   std::atomic<int> snapshots{0};
@@ -1724,7 +2471,7 @@ TEST_F(TxnOrphanLockBugTest, RemotePrimaryLastPageCommitStopsRollbackBeforeFirst
 }
 
 TEST_F(TxnOrphanLockBugTest, RemotePrimaryRejectsConflictingWritersDuringPageApply) {
-  keys_.resize(3);
+  ResizeKeys(3);
   for (int64_t decision : {kCommitTs, int64_t{0}}) {
     CleanRegionCFs();
     ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
@@ -1829,7 +2576,7 @@ TEST_F(TxnOrphanLockBugTest, RemotePrimaryPagedResolveRetriesDuringOptimisticPre
 }
 
 TEST_F(TxnOrphanLockBugTest, RemotePrimaryPrewriteWithCommitModeStillBlocksBlindRetry) {
-  keys_.resize(3);
+  ResizeKeys(3);
   ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
   const auto writes_before = mono_engine_->writes.load();
   for (bool one_pc : {true, false}) {
@@ -1857,7 +2604,7 @@ TEST_F(TxnOrphanLockBugTest, RemotePrimaryPrewriteWithCommitModeStillBlocksBlind
 }
 
 TEST_F(TxnOrphanLockBugTest, RemotePrimaryUncertainSecondaryCheckStillBlocksBlindRetry) {
-  keys_.resize(3);
+  ResizeKeys(3);
   ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
   pb::store::TxnCheckSecondaryLocksRequest check;
   check.set_start_ts(kStartTs);
@@ -1882,7 +2629,7 @@ TEST_F(TxnOrphanLockBugTest, RemotePrimaryUncertainSecondaryCheckStillBlocksBlin
 }
 
 TEST_F(TxnOrphanLockBugTest, RemotePrimaryRetriesOnlyMatchingDecisionWhileCommitIsApplying) {
-  keys_.resize(3);
+  ResizeKeys(3);
   ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
   const auto writes_before = mono_engine_->writes.load();
   pb::store::TxnResolveLockResponse rollback;
@@ -1910,7 +2657,7 @@ TEST_F(TxnOrphanLockBugTest, RemotePrimaryRetriesOnlyMatchingDecisionWhileCommit
 }
 
 TEST_F(TxnOrphanLockBugTest, SupersededPagePropagatesItsPersistedRollback) {
-  keys_.resize(3);
+  ResizeKeys(3);
   ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
   auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
   manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kStartTs}}, false);
@@ -1955,6 +2702,2526 @@ TEST_F(TxnOrphanLockBugTest, SupersededPagePropagatesItsPersistedRollback) {
   EXPECT_EQ(dump.write_values(4).write_info().op(), pb::store::Op::Put);
   ASSERT_EQ(dump.data_keys_size(), 1);
   EXPECT_EQ(dump.data_values(0).value(), std::string(512, keys_.back().back()));
+}
+
+TEST_F(TxnOrphanLockBugTest, MissingReclaimedCommitVetoesPendingSiblingRollback) {
+  ResizeKeys(2);
+  ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks({keys_[0]}));
+  ASSERT_TRUE(raw_engine_->Writer()
+                  ->KvDelete(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_[0]));
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+
+  pb::store::TxnResolveLockRequest resolve;
+  resolve.set_start_ts(kStartTs);
+  resolve.set_commit_ts(0);
+  resolve.add_keys(keys_[0]);
+  resolve.add_keys(keys_[1]);
+  auto response = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+  EXPECT_EQ(response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS);
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  const auto after = Dump();
+  EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+  ASSERT_EQ(after.lock_keys_size(), 1);
+  EXPECT_EQ(after.lock_keys(0).key(), keys_[1]);
+  ASSERT_EQ(after.data_keys_size(), 2);
+  EXPECT_EQ(after.data_values(1).value(), std::string(512, keys_[1].back()));
+}
+
+TEST_F(TxnOrphanLockBugTest, PaginatedExactPrimaryRollbackCleansReclaimedOrphan) {
+  ResizeKeys(2);
+  ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks({keys_[1]}));
+  pb::store::WriteInfo rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.set_op(pb::store::Op::Rollback);
+  pb::common::KeyValue rollback_kv;
+  rollback_kv.set_key(mvcc::Codec::EncodeKey(keys_[0], kStartTs));
+  rollback_kv.set_value(rollback.SerializeAsString());
+  ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_[1]));
+  // GC must not reclaim the exact primary decision used by this test.
+  ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, rollback_kv).ok());
+
+  const auto old_limit = FLAGS_stream_message_max_limit_size;
+  FLAGS_stream_message_max_limit_size = 1;
+  auto response = BatchResolve(0);
+  FLAGS_stream_message_max_limit_size = old_limit;
+  ASSERT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  ASSERT_EQ(dump.data_keys_size(), 1);
+  EXPECT_EQ(dump.data_keys(0).key(), keys_[1]);
+  EXPECT_EQ(dump.data_values(0).value(), std::string(512, 'Z'));
+  ASSERT_EQ(dump.write_keys_size(), 3);
+  for (int i = 0; i < dump.write_keys_size(); ++i) {
+    if (dump.write_keys(i).commit_ts() == kNewCommitTs) {
+      EXPECT_EQ(dump.write_keys(i).key(), keys_[1]);
+      EXPECT_EQ(dump.write_values(i).write_info().start_ts(), kNewStartTs);
+      EXPECT_EQ(dump.write_values(i).write_info().op(), pb::store::Op::Put);
+    } else {
+      EXPECT_EQ(dump.write_keys(i).commit_ts(), kStartTs);
+      EXPECT_EQ(dump.write_values(i).write_info().start_ts(), kStartTs);
+      EXPECT_EQ(dump.write_values(i).write_info().op(), pb::store::Op::Rollback);
+    }
+  }
+  auto scan = Scan();
+  ASSERT_EQ(scan.error().errcode(), pb::error::OK);
+  ASSERT_EQ(scan.kvs_size(), 1);
+  EXPECT_EQ(scan.kvs(0).key(), keys_[1]);
+  EXPECT_EQ(scan.kvs(0).value(), std::string(512, 'Z'));
+}
+
+TEST_F(TxnOrphanLockBugTest, CompletedLocalPrimaryRollbackAuthorizesLaterAmbiguousPage) {
+  ResizeKeys(2);
+  ASSERT_NO_FATAL_FAILURE(Prewrite());
+  const auto writes_before = mono_engine_->writes.load();
+  bool ambiguous_page_prepared = false;
+  raw_engine_->before_snapshot = [&] {
+    if (ambiguous_page_prepared || mono_engine_->writes.load() != writes_before + 1) {
+      return;
+    }
+    ambiguous_page_prepared = true;
+    // Page two was already returned by the original lock stream. Its lock is
+    // gone by the time ResolveLockKeys takes that page's snapshot, and a newer
+    // leader safe point makes the missing decision ambiguous.
+    EXPECT_TRUE(raw_engine_->Writer()
+                    ->KvDelete(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(keys_[1], Constant::kLockVer))
+                    .ok());
+    auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+    manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+  };
+
+  const auto old_limit = FLAGS_stream_message_max_limit_size;
+  FLAGS_stream_message_max_limit_size = 1;
+  auto response = BatchResolve(0);
+  FLAGS_stream_message_max_limit_size = old_limit;
+  raw_engine_->before_snapshot = nullptr;
+  ASSERT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+  EXPECT_TRUE(ambiguous_page_prepared);
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before + 1);
+
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  ASSERT_EQ(dump.write_keys_size(), 1);
+  EXPECT_EQ(dump.write_keys(0).key(), keys_[0]);
+  EXPECT_EQ(dump.write_keys(0).commit_ts(), kStartTs);
+  EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Rollback);
+  ASSERT_EQ(dump.data_keys_size(), 1);
+  EXPECT_EQ(dump.data_keys(0).key(), keys_[1]);
+}
+
+TEST_F(TxnOrphanLockBugTest, LocalPrimaryRejectsSecondaryRollbackPromotionBeforeAmbiguousPage) {
+  for (bool inline_put : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "inline_put=" << inline_put);
+    CleanRegionCFs();
+    ResizeKeys(3);
+    pb::store::TxnPrewriteRequest prewrite;
+    prewrite.set_primary_lock(keys_[0]);
+    prewrite.set_start_ts(kStartTs);
+    prewrite.set_lock_ttl(kLockTtlMs);
+    prewrite.set_txn_size(keys_.size());
+    prewrite.set_try_one_pc(false);
+    for (int i = 0; i < 3; ++i) {
+      auto* mutation = prewrite.add_mutations();
+      mutation->set_op(i == 2 && !inline_put ? pb::store::Op::Delete : pb::store::Op::Put);
+      mutation->set_key(keys_[i]);
+      if (mutation->op() == pb::store::Op::Put) {
+        mutation->set_value(std::string(i == 2 ? 32 : 512, keys_[i].back()));
+      }
+    }
+    auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+    ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+    ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+
+    if (inline_put) {
+      const auto encoded_lock = mvcc::Codec::EncodeKey(keys_[2], Constant::kLockVer);
+      pb::common::KeyValue lock_kv;
+      ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, encoded_lock, *lock_kv.mutable_value()).ok());
+      pb::store::LockInfo lock;
+      ASSERT_TRUE(lock.ParseFromString(lock_kv.value()));
+      ASSERT_TRUE(lock.short_value().empty());
+      const auto encoded_data = mvcc::Codec::EncodeKey(keys_[2], kStartTs);
+      ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnDataCF, encoded_data, *lock.mutable_short_value()).ok());
+      lock_kv.set_key(encoded_lock);
+      lock_kv.set_value(lock.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, lock_kv).ok());
+      ASSERT_TRUE(raw_engine_->Writer()->KvDelete(Constant::kTxnDataCF, encoded_data).ok());
+    }
+
+    // The local primary has neither its lock nor an exact decision, only a newer write.
+    ASSERT_TRUE(raw_engine_->Writer()
+                    ->KvDelete(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer))
+                    .ok());
+    pb::store::WriteInfo newer;
+    newer.set_start_ts(kNewStartTs);
+    newer.set_op(pb::store::Op::Put);
+    newer.set_short_value("newer");
+    pb::common::KeyValue newer_kv;
+    newer_kv.set_key(mvcc::Codec::EncodeKey(keys_[0], kNewCommitTs));
+    newer_kv.set_value(newer.SerializeAsString());
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, newer_kv).ok());
+
+    // A secondary rollback is not proof that the primary rolled back. The last
+    // page is ambiguous only after the safe point advances below its Delete or
+    // inline Put lock, so the original validation pass must still succeed.
+    pb::store::WriteInfo rollback;
+    rollback.set_start_ts(kStartTs);
+    rollback.set_op(pb::store::Op::Rollback);
+    pb::common::KeyValue rollback_kv;
+    rollback_kv.set_key(mvcc::Codec::EncodeKey(keys_[1], kStartTs));
+    rollback_kv.set_value(rollback.SerializeAsString());
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, rollback_kv).ok());
+    auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+    manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kStartTs}}, false);
+
+    const auto before = Dump();
+    const auto writes_before = mono_engine_->writes.load();
+    int snapshots = 0;
+    bool safe_point_advanced = false;
+    raw_engine_->before_snapshot = [&] {
+      if (++snapshots != 3) return;
+      // Snapshot 1 is the original one-key-page lock stream and snapshot 2 is
+      // its validation reader. Snapshot 3 is the local-primary decision read,
+      // after the complete original scan but before any candidate page write.
+      manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+      safe_point_advanced = true;
+    };
+    const auto old_limit = FLAGS_stream_message_max_limit_size;
+    FLAGS_stream_message_max_limit_size = 1;
+    auto response = BatchResolve(0);
+    FLAGS_stream_message_max_limit_size = old_limit;
+    raw_engine_->before_snapshot = nullptr;
+
+    ASSERT_TRUE(safe_point_advanced);
+    EXPECT_GE(snapshots, 3);
+    EXPECT_EQ(response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << response.ShortDebugString();
+    EXPECT_EQ(response.error().errmsg(), "rollback decision may have been reclaimed by GC");
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+    std::string primary_decision;
+    EXPECT_EQ(raw_engine_->Reader()
+                  ->KvGet(Constant::kTxnWriteCF, mvcc::Codec::EncodeKey(keys_[0], kStartTs), primary_decision)
+                  .error_code(),
+              pb::error::EKEY_NOT_FOUND);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, CommittedDecisionRescanRewindsOriginalCandidates) {
+  ResizeKeys(3);
+  const std::vector<std::string> original_keys{keys_[0], keys_[1]};
+  auto prewrite = MakeOptimisticRemotePrewrite(original_keys);
+  auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+  ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+  ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+
+  // Keep exact committed records and stale locks for both original candidates.
+  pb::common::KeyValue committed_lock;
+  committed_lock.set_key(mvcc::Codec::EncodeKey(keys_[1], Constant::kLockVer));
+  ASSERT_TRUE(
+      raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, committed_lock.key(), *committed_lock.mutable_value()).ok());
+  pb::common::KeyValue first_lock;
+  first_lock.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
+  ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, first_lock.key(), *first_lock.mutable_value()).ok());
+  pb::store::TxnCommitRequest commit;
+  commit.set_start_ts(kStartTs);
+  commit.set_commit_ts(kCommitTs);
+  commit.add_keys(keys_[0]);
+  commit.add_keys(keys_[1]);
+  auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+  ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+  ASSERT_EQ(committed.txn_result().ByteSizeLong(), 0);
+  ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, committed_lock).ok());
+  ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, first_lock).ok());
+
+  // The first original candidate needs the O(page) committed-decision rescan:
+  // its own Put decision was reclaimed, but its newer write proves reclamation.
+  ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_[0]));
+  const auto before = Dump();
+  ASSERT_EQ(before.lock_keys_size(), 2);
+  ASSERT_EQ(before.write_keys_size(), 2);
+  const auto writes_before = mono_engine_->writes.load();
+
+  pb::store::LockInfo unrelated_lock;
+  unrelated_lock.set_key(keys_[2]);
+  unrelated_lock.set_primary_lock(keys_[2]);  // Different from the original remote primary.
+  unrelated_lock.set_lock_ts(kStartTs);
+  unrelated_lock.set_lock_ttl(kLockTtlMs);
+  unrelated_lock.set_lock_type(pb::store::Op::Lock);
+  pb::common::KeyValue unrelated_lock_kv;
+  unrelated_lock_kv.set_key(mvcc::Codec::EncodeKey(keys_[2], Constant::kLockVer));
+  unrelated_lock_kv.set_value(unrelated_lock.SerializeAsString());
+
+  int snapshots = 0;
+  bool unrelated_lock_inserted = false;
+  raw_engine_->before_snapshot = [&] {
+    if (++snapshots != 3) return;
+    // The original stream and validation reader are snapshots 1 and 2. A fresh
+    // rescan stream would take snapshot 3 and incorrectly include this pure
+    // lock; the fixed rewind reaches snapshot 3 only when applying page one.
+    EXPECT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, unrelated_lock_kv).ok());
+    unrelated_lock_inserted = true;
+  };
+  const auto old_limit = FLAGS_stream_message_max_limit_size;
+  FLAGS_stream_message_max_limit_size = 1;
+  auto response = BatchResolve(0);
+  FLAGS_stream_message_max_limit_size = old_limit;
+  raw_engine_->before_snapshot = nullptr;
+
+  ASSERT_TRUE(unrelated_lock_inserted);
+  EXPECT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+  EXPECT_FALSE(response.txn_result().has_locked()) << response.ShortDebugString();
+  EXPECT_EQ(response.txn_result().ByteSizeLong(), 0) << response.ShortDebugString();
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before + 2);
+
+  const auto after = Dump();
+  ASSERT_EQ(after.lock_keys_size(), 1) << after.ShortDebugString();
+  EXPECT_EQ(after.lock_keys(0).key(), keys_[2]);
+  EXPECT_EQ(after.lock_values(0).lock_info().SerializeAsString(), unrelated_lock.SerializeAsString());
+  std::string preserved_lock;
+  ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, unrelated_lock_kv.key(), preserved_lock).ok());
+  EXPECT_EQ(preserved_lock, unrelated_lock_kv.value());
+
+  // Both original pages completed their committed cleanup; data and write CFs
+  // are untouched, and no partial-write locked result leaves a mixed state.
+  ASSERT_EQ(after.data_keys_size(), before.data_keys_size());
+  ASSERT_EQ(after.write_keys_size(), before.write_keys_size());
+  for (int i = 0; i < before.data_keys_size(); ++i) {
+    EXPECT_EQ(after.data_keys(i).SerializeAsString(), before.data_keys(i).SerializeAsString());
+    EXPECT_EQ(after.data_values(i).SerializeAsString(), before.data_values(i).SerializeAsString());
+  }
+  for (int i = 0; i < before.write_keys_size(); ++i) {
+    EXPECT_EQ(after.write_keys(i).SerializeAsString(), before.write_keys(i).SerializeAsString());
+    EXPECT_EQ(after.write_values(i).SerializeAsString(), before.write_values(i).SerializeAsString());
+    EXPECT_NE(after.write_values(i).write_info().op(), pb::store::Op::Rollback);
+  }
+  for (const auto& key : original_keys) {
+    std::string lock;
+    EXPECT_EQ(raw_engine_->Reader()
+                  ->KvGet(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(key, Constant::kLockVer), lock)
+                  .error_code(),
+              pb::error::EKEY_NOT_FOUND);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, ReclaimedOrphanCleanupSupportsDirectCommitAndRemoteResolve) {
+  ResizeKeys(2);
+  auto prepare = [&](pb::store::TxnCommitRequest& commit) {
+    CleanRegionCFs();
+    ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
+    pb::common::KeyValue stale_lock;
+    stale_lock.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
+    ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_lock.key(), *stale_lock.mutable_value()).ok());
+    commit.Clear();
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    for (const auto& key : keys_) commit.add_keys(key);
+    auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+    ASSERT_EQ(committed.txn_result().ByteSizeLong(), 0);
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_lock).ok());
+    ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_[0]));
+  };
+
+  pb::store::TxnCommitRequest commit;
+  ASSERT_NO_FATAL_FAILURE(prepare(commit));
+  auto recommitted = Call(&StoreServiceImpl::TxnCommit, commit);
+  ASSERT_EQ(recommitted.error().errcode(), pb::error::OK) << recommitted.ShortDebugString();
+  ASSERT_EQ(recommitted.txn_result().ByteSizeLong(), 0);
+  ASSERT_NO_FATAL_FAILURE(CheckCommittedRows(0));
+
+  ASSERT_NO_FATAL_FAILURE(prepare(commit));
+  pb::store::TxnResolveLockRequest resolve;
+  resolve.set_start_ts(kStartTs);
+  resolve.set_commit_ts(kCommitTs);
+  for (const auto& key : keys_) resolve.add_keys(key);
+  auto resolved = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+  ASSERT_EQ(resolved.error().errcode(), pb::error::OK) << resolved.ShortDebugString();
+  ASSERT_EQ(resolved.txn_result().ByteSizeLong(), 0);
+  ASSERT_NO_FATAL_FAILURE(CheckCommittedRows(0));
+}
+
+TEST_F(TxnOrphanLockBugTest, ExactPrimaryRollbackOverridesPossibleGcInEveryEntrypointAndKeyOrder) {
+  auto prepare = [&](bool primary_last, bool restore_secondary_lock) {
+    CleanRegionCFs();
+    ResizeKeys(2);
+    const auto& primary = primary_last ? keys_[1] : keys_[0];
+    const auto& secondary = primary_last ? keys_[0] : keys_[1];
+    pb::store::TxnPrewriteRequest prewrite;
+    prewrite.set_primary_lock(primary);
+    prewrite.set_start_ts(kStartTs);
+    prewrite.set_lock_ttl(kLockTtlMs);
+    prewrite.set_txn_size(keys_.size());
+    prewrite.set_try_one_pc(false);
+    for (const auto& key : keys_) {
+      auto* mutation = prewrite.add_mutations();
+      mutation->set_op(pb::store::Op::Put);
+      mutation->set_key(key);
+      mutation->set_value(std::string(512, key.back()));
+    }
+    auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+    ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+    ASSERT_EQ(prewritten.txn_result_size(), 0);
+
+    pb::common::KeyValue stale_lock;
+    stale_lock.set_key(mvcc::Codec::EncodeKey(secondary, Constant::kLockVer));
+    ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_lock.key(), *stale_lock.mutable_value()).ok());
+    pb::store::TxnCommitRequest commit;
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    commit.add_keys(secondary);
+    auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+    if (restore_secondary_lock) {
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_lock).ok());
+    }
+
+    pb::store::WriteInfo rollback;
+    rollback.set_start_ts(kStartTs);
+    rollback.set_op(pb::store::Op::Rollback);
+    pb::common::KeyValue rollback_kv;
+    rollback_kv.set_key(mvcc::Codec::EncodeKey(primary, kStartTs));
+    rollback_kv.set_value(rollback.SerializeAsString());
+    ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(secondary));
+    // Keep the authoritative primary rollback after GC has run.
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, rollback_kv).ok());
+  };
+  auto check_success = [&](int expected_writes) {
+    auto dump = Dump();
+    EXPECT_EQ(dump.lock_keys_size(), 0);
+    ASSERT_EQ(dump.data_keys_size(), 1);
+    ASSERT_EQ(dump.write_keys_size(), expected_writes);
+    int rollbacks = 0;
+    int successors = 0;
+    for (int i = 0; i < dump.write_keys_size(); ++i) {
+      if (dump.write_keys(i).commit_ts() == kStartTs) {
+        ++rollbacks;
+        EXPECT_EQ(dump.write_values(i).write_info().start_ts(), kStartTs);
+        EXPECT_EQ(dump.write_values(i).write_info().op(), pb::store::Op::Rollback);
+      } else {
+        ++successors;
+        EXPECT_EQ(dump.write_keys(i).commit_ts(), kNewCommitTs);
+        EXPECT_EQ(dump.write_values(i).write_info().op(), pb::store::Op::Put);
+      }
+    }
+    EXPECT_EQ(rollbacks, expected_writes - 1);
+    EXPECT_EQ(successors, 1);
+    auto scan = Scan();
+    ASSERT_EQ(scan.error().errcode(), pb::error::OK);
+    ASSERT_EQ(scan.kvs_size(), 1);
+    EXPECT_EQ(scan.kvs(0).value(), std::string(512, 'Z'));
+  };
+
+  const RollbackEntrypoint entrypoints[] = {
+      RollbackEntrypoint::kResolve, RollbackEntrypoint::kBatchRollback,
+      RollbackEntrypoint::kBatchSinglePage, RollbackEntrypoint::kBatchMultiPage};
+  for (auto entrypoint : entrypoints) {
+    for (bool primary_last : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "entrypoint=" << static_cast<int>(entrypoint)
+                                        << " primary_last=" << primary_last);
+      ASSERT_NO_FATAL_FAILURE(prepare(primary_last, /*restore_secondary_lock=*/true));
+      ASSERT_EQ(RollbackThrough(entrypoint), pb::error::OK) << last_rollback_error;
+      ASSERT_NO_FATAL_FAILURE(check_success(3));
+    }
+  }
+
+  // A missing Resolve key supplies read-only ambiguity evidence. Exact primary
+  // rollback authorizes cleanup, but must not manufacture a marker on that key.
+  for (bool primary_last : {false, true}) {
+    ASSERT_NO_FATAL_FAILURE(prepare(primary_last, /*restore_secondary_lock=*/false));
+    ASSERT_EQ(RollbackThrough(RollbackEntrypoint::kResolve), pb::error::OK);
+    ASSERT_NO_FATAL_FAILURE(check_success(2));
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, SecondaryRollbackCannotOverridePossibleGcInAnyEntrypointOrKeyOrder) {
+  const RollbackEntrypoint entrypoints[] = {
+      RollbackEntrypoint::kResolve, RollbackEntrypoint::kBatchRollback,
+      RollbackEntrypoint::kBatchSinglePage, RollbackEntrypoint::kBatchMultiPage};
+  for (auto entrypoint : entrypoints) {
+    for (bool rollback_last : {false, true}) {
+      CleanRegionCFs();
+      ResizeKeys(2);
+      ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
+      const auto& rollback_key = rollback_last ? keys_[1] : keys_[0];
+      const auto& ambiguous_key = rollback_last ? keys_[0] : keys_[1];
+      pb::store::WriteInfo rollback;
+      rollback.set_start_ts(kStartTs);
+      rollback.set_op(pb::store::Op::Rollback);
+      pb::common::KeyValue rollback_kv;
+      rollback_kv.set_key(mvcc::Codec::EncodeKey(rollback_key, kStartTs));
+      rollback_kv.set_value(rollback.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, rollback_kv).ok());
+      pb::store::WriteInfo newer;
+      newer.set_start_ts(kNewStartTs);
+      newer.set_op(pb::store::Op::Put);
+      newer.set_short_value("newer");
+      pb::common::KeyValue newer_kv;
+      newer_kv.set_key(mvcc::Codec::EncodeKey(ambiguous_key, kNewCommitTs));
+      newer_kv.set_value(newer.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, newer_kv).ok());
+      auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+      manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+
+      const auto before = Dump();
+      const auto writes_before = mono_engine_->writes.load();
+      EXPECT_EQ(RollbackThrough(entrypoint), pb::error::EILLEGAL_PARAMTETERS);
+      EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+      EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RemotePrimaryCompletedCommitBeforeExclusiveRejectsSingleAndMultiPageRollback) {
+  for (bool paged : {false, true}) {
+    CleanRegionCFs();
+    ResizeKeys(paged ? 3 : 1);
+    ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
+    const auto writes_before = mono_engine_->writes.load();
+    std::atomic<int> snapshots{0};
+    pb::store::TxnCommitResponse committed;
+    raw_engine_->after_snapshot = [&] {
+      // Multi-page old code is in prevalidation; single-page old code has
+      // already skipped it. In both cases the opposite decision fully finishes
+      // before the resolver can become exclusive.
+      if (++snapshots != (paged ? 2 : 1)) return;
+      pb::store::TxnCommitRequest commit;
+      commit.set_start_ts(kStartTs);
+      commit.set_commit_ts(kCommitTs);
+      for (const auto& key : keys_) commit.add_keys(key);
+      committed = Call(&StoreServiceImpl::TxnCommit, commit);
+      EXPECT_EQ(committed.error().errcode(), pb::error::OK) << commit.ShortDebugString();
+    };
+    const auto old_limit = FLAGS_stream_message_max_limit_size;
+    FLAGS_stream_message_max_limit_size = paged ? 2 : 100;
+    auto resolved = BatchResolve(0);
+    FLAGS_stream_message_max_limit_size = old_limit;
+    raw_engine_->after_snapshot = nullptr;
+
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+    EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS);
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before + 1);  // Only the completed commit.
+    auto dump = Dump();
+    EXPECT_EQ(dump.lock_keys_size(), 0);
+    ASSERT_EQ(dump.write_keys_size(), keys_.size());
+    ASSERT_EQ(dump.data_keys_size(), keys_.size());
+    for (const auto& write : dump.write_values()) {
+      EXPECT_EQ(write.write_info().op(), pb::store::Op::Put);
+      EXPECT_EQ(write.write_info().start_ts(), kStartTs);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RemotePrimaryCompletedOppositeDecisionOnNewKeyRejectsSingleAndMultiPageResolve) {
+  for (int64_t resolver_commit_ts : {int64_t{0}, kCommitTs}) {
+    for (bool paged : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "resolver_commit_ts=" << resolver_commit_ts << " paged=" << paged);
+      CleanRegionCFs();
+      ResizeKeys(paged ? 3 : 2);
+      const std::string new_key = keys_.back();
+      const std::vector<std::string> pending(keys_.begin(), keys_.end() - 1);
+      auto initial = MakeOptimisticRemotePrewrite(pending);
+      ASSERT_EQ(Call(&StoreServiceImpl::TxnPrewrite, initial).error().errcode(), pb::error::OK);
+      const auto writes_before = mono_engine_->writes.load();
+
+      std::atomic<int> snapshots{0};
+      pb::store::TxnPrewriteResponse new_prewrite;
+      pb::store::TxnCommitResponse new_commit;
+      pb::store::TxnBatchRollbackResponse new_rollback;
+      raw_engine_->after_snapshot = [&] {
+        if (++snapshots != 2) return;
+        // The new key is absent from both the original candidates and this
+        // validation snapshot, and its final operation exits before TryMakeExclusive.
+        raw_engine_->after_snapshot = nullptr;
+        auto request = MakeOptimisticRemotePrewrite({new_key});
+        EXPECT_FALSE(new_key.empty());
+        EXPECT_EQ(request.start_ts(), kStartTs);
+        ASSERT_EQ(request.mutations_size(), 1);
+        EXPECT_FALSE(request.mutations(0).key().empty());
+        EXPECT_EQ(request.primary_lock(), region_->Range(false).end_key());
+        new_prewrite = Call(&StoreServiceImpl::TxnPrewrite, request);
+        EXPECT_EQ(request.start_ts(), kStartTs);
+        EXPECT_EQ(new_prewrite.error().errcode(), pb::error::OK) << request.ShortDebugString();
+        if (resolver_commit_ts == 0) {
+          pb::store::TxnCommitRequest commit;
+          commit.set_start_ts(kStartTs);
+          commit.set_commit_ts(kCommitTs);
+          commit.add_keys(new_key);
+          new_commit = Call(&StoreServiceImpl::TxnCommit, commit);
+        } else {
+          pb::store::TxnBatchRollbackRequest rollback;
+          rollback.set_start_ts(kStartTs);
+          rollback.add_keys(new_key);
+          new_rollback = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+        }
+      };
+      const auto old_limit = FLAGS_stream_message_max_limit_size;
+      FLAGS_stream_message_max_limit_size = paged ? 1 : 100;
+      auto resolved = BatchResolve(resolver_commit_ts);
+      FLAGS_stream_message_max_limit_size = old_limit;
+      raw_engine_->after_snapshot = nullptr;
+
+      ASSERT_EQ(new_prewrite.error().errcode(), pb::error::OK) << new_prewrite.ShortDebugString();
+      if (resolver_commit_ts == 0) {
+        ASSERT_EQ(new_commit.error().errcode(), pb::error::OK) << new_commit.ShortDebugString();
+      } else {
+        ASSERT_EQ(new_rollback.error().errcode(), pb::error::OK) << new_rollback.ShortDebugString();
+      }
+      EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+      EXPECT_EQ(mono_engine_->writes.load(), writes_before + 2);  // New prewrite + its final operation only.
+      auto dump = Dump();
+      ASSERT_EQ(dump.lock_keys_size(), pending.size());
+      ASSERT_EQ(dump.write_keys_size(), 1);
+      EXPECT_EQ(dump.write_keys(0).key(), new_key);
+      EXPECT_EQ(dump.write_values(0).write_info().op(),
+                resolver_commit_ts == 0 ? pb::store::Op::Put : pb::store::Op::Rollback);
+      ASSERT_EQ(dump.data_keys_size(), resolver_commit_ts == 0 ? keys_.size() : pending.size());
+      for (size_t i = 0; i < pending.size(); ++i) {
+        EXPECT_EQ(dump.lock_keys(i).key(), pending[i]);
+        EXPECT_EQ(dump.data_values(i).value(), std::string(512, pending[i].back()));
+      }
+
+      // The failed resolver was the last active operation. Its completion
+      // flags must not block the matching retry after the conflict is known.
+      const int64_t completed_decision = resolver_commit_ts == 0 ? kCommitTs : 0;
+      ASSERT_EQ(BatchResolve(completed_decision).error().errcode(), pb::error::OK);
+      dump = Dump();
+      EXPECT_EQ(dump.lock_keys_size(), 0);
+      ASSERT_EQ(dump.write_keys_size(), keys_.size());
+      EXPECT_EQ(dump.data_keys_size(), completed_decision == 0 ? 0 : keys_.size());
+      for (const auto& write : dump.write_values()) {
+        EXPECT_EQ(write.write_info().op(), completed_decision == 0 ? pb::store::Op::Rollback : pb::store::Op::Put);
+      }
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RemotePrimaryCompletedSameDecisionOnNewKeyRevalidatesAndResolves) {
+  for (int64_t decision : {int64_t{0}, kCommitTs}) {
+    for (bool paged : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "decision=" << decision << " paged=" << paged);
+      CleanRegionCFs();
+      ResizeKeys(paged ? 3 : 2);
+      const std::string new_key = keys_.back();
+      const std::vector<std::string> pending(keys_.begin(), keys_.end() - 1);
+      auto initial = MakeOptimisticRemotePrewrite(pending);
+      ASSERT_EQ(Call(&StoreServiceImpl::TxnPrewrite, initial).error().errcode(), pb::error::OK);
+
+      std::atomic<int> snapshots{0};
+      pb::store::TxnCommitResponse new_commit;
+      pb::store::TxnBatchRollbackResponse new_rollback;
+      raw_engine_->after_snapshot = [&] {
+        if (++snapshots != 2) return;
+        raw_engine_->after_snapshot = nullptr;
+        auto request = MakeOptimisticRemotePrewrite({new_key});
+        ASSERT_EQ(Call(&StoreServiceImpl::TxnPrewrite, request).error().errcode(), pb::error::OK);
+        if (decision == 0) {
+          pb::store::TxnBatchRollbackRequest rollback;
+          rollback.set_start_ts(kStartTs);
+          rollback.add_keys(new_key);
+          new_rollback = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+        } else {
+          pb::store::TxnCommitRequest commit;
+          commit.set_start_ts(kStartTs);
+          commit.set_commit_ts(kCommitTs);
+          commit.add_keys(new_key);
+          new_commit = Call(&StoreServiceImpl::TxnCommit, commit);
+        }
+      };
+      const auto old_limit = FLAGS_stream_message_max_limit_size;
+      FLAGS_stream_message_max_limit_size = paged ? 1 : 100;
+      auto resolved = BatchResolve(decision);
+      FLAGS_stream_message_max_limit_size = old_limit;
+      raw_engine_->after_snapshot = nullptr;
+
+      ASSERT_EQ(resolved.error().errcode(), pb::error::OK) << resolved.ShortDebugString();
+      if (decision == 0) {
+        ASSERT_EQ(new_rollback.error().errcode(), pb::error::OK) << new_rollback.ShortDebugString();
+      } else {
+        ASSERT_EQ(new_commit.error().errcode(), pb::error::OK) << new_commit.ShortDebugString();
+      }
+      auto dump = Dump();
+      EXPECT_EQ(dump.lock_keys_size(), 0);
+      ASSERT_EQ(dump.write_keys_size(), keys_.size());
+      EXPECT_EQ(dump.data_keys_size(), decision == 0 ? 0 : keys_.size());
+      for (const auto& write : dump.write_values()) {
+        EXPECT_EQ(write.write_info().op(), decision == 0 ? pb::store::Op::Rollback : pb::store::Op::Put);
+      }
+      ASSERT_EQ(BatchResolve(decision).error().errcode(), pb::error::OK);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, LocalPrimaryCompletedCommitOnNewSecondaryRejectsSingleAndMultiPageRollback) {
+  for (bool paged : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "paged=" << paged);
+    CleanRegionCFs();
+    ResizeKeys(paged ? 3 : 2);
+    const std::string new_key = keys_.back();
+    const std::vector<std::string> pending(keys_.begin(), keys_.end() - 1);
+    auto initial = MakeOptimisticRemotePrewrite(pending);
+    initial.set_primary_lock(pending.front());
+    initial.set_txn_size(keys_.size());
+    ASSERT_EQ(Call(&StoreServiceImpl::TxnPrewrite, initial).error().errcode(), pb::error::OK);
+    const auto writes_before = mono_engine_->writes.load();
+
+    std::atomic<int> snapshots{0};
+    pb::store::TxnPrewriteResponse new_prewrite;
+    pb::store::TxnCommitResponse new_commit;
+    raw_engine_->after_snapshot = [&] {
+      if (++snapshots != 1) return;
+      // Complete the new secondary after the original local-primary scan but
+      // before the resolver acquires the primary latch or becomes exclusive.
+      raw_engine_->after_snapshot = nullptr;
+      auto request = MakeOptimisticRemotePrewrite({new_key});
+      request.set_primary_lock(pending.front());
+      request.set_txn_size(keys_.size());
+      new_prewrite = Call(&StoreServiceImpl::TxnPrewrite, request);
+      pb::store::TxnCommitRequest commit;
+      commit.set_start_ts(kStartTs);
+      commit.set_commit_ts(kCommitTs);
+      commit.add_keys(new_key);
+      new_commit = Call(&StoreServiceImpl::TxnCommit, commit);
+    };
+    const auto old_limit = FLAGS_stream_message_max_limit_size;
+    FLAGS_stream_message_max_limit_size = paged ? 1 : 100;
+    auto resolved = BatchResolve(0);
+    FLAGS_stream_message_max_limit_size = old_limit;
+    raw_engine_->after_snapshot = nullptr;
+
+    ASSERT_EQ(new_prewrite.error().errcode(), pb::error::OK) << new_prewrite.ShortDebugString();
+    ASSERT_EQ(new_commit.error().errcode(), pb::error::OK) << new_commit.ShortDebugString();
+    EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before + 2);  // Only the new prewrite and commit.
+    auto dump = Dump();
+    ASSERT_EQ(dump.lock_keys_size(), pending.size());
+    ASSERT_EQ(dump.write_keys_size(), 1);
+    EXPECT_EQ(dump.write_keys(0).key(), new_key);
+    EXPECT_EQ(dump.write_keys(0).commit_ts(), kCommitTs);
+    EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Put);
+    ASSERT_EQ(dump.data_keys_size(), keys_.size());
+    for (size_t i = 0; i < pending.size(); ++i) {
+      EXPECT_EQ(dump.lock_keys(i).key(), pending[i]);
+      EXPECT_EQ(dump.data_values(i).value(), std::string(512, pending[i].back()));
+    }
+
+    ASSERT_EQ(BatchResolve(kCommitTs).error().errcode(), pb::error::OK);
+    dump = Dump();
+    EXPECT_EQ(dump.lock_keys_size(), 0);
+    ASSERT_EQ(dump.write_keys_size(), keys_.size());
+    ASSERT_EQ(dump.data_keys_size(), keys_.size());
+    for (const auto& write : dump.write_values()) {
+      EXPECT_EQ(write.write_info().op(), pb::store::Op::Put);
+      EXPECT_EQ(write.write_info().start_ts(), kStartTs);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, LocalPrimarySameDirectionAdditionsRevalidateSingleAndMultiPage) {
+  for (int64_t decision : {int64_t{0}, kCommitTs}) {
+    for (bool paged : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "decision=" << decision << " paged=" << paged);
+      CleanRegionCFs();
+      ResizeKeys(paged ? 3 : 2);
+      const std::string new_key = keys_.back();
+      const std::vector<std::string> pending(keys_.begin(), keys_.end() - 1);
+      auto initial = MakeOptimisticRemotePrewrite(pending);
+      initial.set_primary_lock(pending.front());
+      initial.set_txn_size(keys_.size());
+      ASSERT_EQ(Call(&StoreServiceImpl::TxnPrewrite, initial).error().errcode(), pb::error::OK);
+
+      std::atomic<int> snapshots{0};
+      pb::store::TxnPrewriteResponse new_prewrite;
+      pb::store::TxnCommitResponse new_commit;
+      raw_engine_->after_snapshot = [&] {
+        if (++snapshots != 1) return;
+        raw_engine_->after_snapshot = nullptr;
+        auto request = MakeOptimisticRemotePrewrite({new_key});
+        request.set_primary_lock(pending.front());
+        request.set_txn_size(keys_.size());
+        new_prewrite = Call(&StoreServiceImpl::TxnPrewrite, request);
+        if (decision != 0) {
+          pb::store::TxnCommitRequest commit;
+          commit.set_start_ts(kStartTs);
+          commit.set_commit_ts(kCommitTs);
+          commit.add_keys(new_key);
+          new_commit = Call(&StoreServiceImpl::TxnCommit, commit);
+        }
+      };
+      const auto old_limit = FLAGS_stream_message_max_limit_size;
+      FLAGS_stream_message_max_limit_size = paged ? 1 : 100;
+      auto resolved = BatchResolve(decision);
+      FLAGS_stream_message_max_limit_size = old_limit;
+      raw_engine_->after_snapshot = nullptr;
+
+      ASSERT_EQ(new_prewrite.error().errcode(), pb::error::OK) << new_prewrite.ShortDebugString();
+      if (decision != 0) {
+        ASSERT_EQ(new_commit.error().errcode(), pb::error::OK) << new_commit.ShortDebugString();
+      }
+      ASSERT_EQ(resolved.error().errcode(), pb::error::OK) << resolved.ShortDebugString();
+      auto dump = Dump();
+      EXPECT_EQ(dump.lock_keys_size(), 0);
+      ASSERT_EQ(dump.write_keys_size(), keys_.size());
+      EXPECT_EQ(dump.data_keys_size(), decision == 0 ? 0 : keys_.size());
+      for (const auto& write : dump.write_values()) {
+        EXPECT_EQ(write.write_info().op(), decision == 0 ? pb::store::Op::Rollback : pb::store::Op::Put);
+        EXPECT_EQ(write.write_info().start_ts(), kStartTs);
+      }
+      ASSERT_EQ(BatchResolve(decision).error().errcode(), pb::error::OK);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, LocalPrimaryFreshPassRejectsNewAsyncSecondaryBeforePrimaryWrite) {
+  constexpr int64_t resolver_commit_ts = kCommitTs;
+  for (bool paged : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "paged=" << paged);
+    CleanRegionCFs();
+    ResizeKeys(paged ? 4 : 2);
+    const std::string new_key = keys_.back();
+    const std::vector<std::string> pending(keys_.begin(), keys_.end() - 1);
+    auto initial = MakeAsyncPrewrite(pending);
+    initial.set_txn_size(keys_.size());
+    auto initial_prewrite = Call(&StoreServiceImpl::TxnPrewrite, initial);
+    ASSERT_EQ(initial_prewrite.error().errcode(), pb::error::OK) << initial_prewrite.ShortDebugString();
+    ASSERT_LT(initial_prewrite.min_commit_ts(), resolver_commit_ts);
+    const auto writes_before = mono_engine_->writes.load();
+
+    std::atomic<int> snapshots{0};
+    pb::store::TxnPrewriteResponse new_prewrite;
+    int writes_after_new_prewrite = -1;
+    raw_engine_->after_snapshot = [&] {
+      if (++snapshots != 1) return;
+      // The original stream cannot contain this key. Its completed prewrite
+      // forces Pass 1 to recheck the original candidates; only the fresh Pass 2
+      // can discover the new secondary and veto the resolver commit timestamp.
+      raw_engine_->after_snapshot = nullptr;
+      auto request = MakeAsyncPrewrite({new_key});
+      request.set_use_async_commit(false);
+      request.set_primary_lock(pending.front());
+      request.set_txn_size(keys_.size());
+      request.set_min_commit_ts(resolver_commit_ts + 1);
+      new_prewrite = Call(&StoreServiceImpl::TxnPrewrite, request);
+      writes_after_new_prewrite = mono_engine_->writes.load();
+    };
+    const auto old_limit = FLAGS_stream_message_max_limit_size;
+    FLAGS_stream_message_max_limit_size = paged ? 1 : 100;
+    auto resolved = BatchResolve(resolver_commit_ts);
+    FLAGS_stream_message_max_limit_size = old_limit;
+    raw_engine_->after_snapshot = nullptr;
+
+    ASSERT_EQ(new_prewrite.error().errcode(), pb::error::OK) << new_prewrite.ShortDebugString();
+    std::string new_lock_value;
+    ASSERT_TRUE(raw_engine_->Reader()
+                    ->KvGet(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(new_key, Constant::kLockVer), new_lock_value)
+                    .ok());
+    pb::store::LockInfo new_lock;
+    ASSERT_TRUE(new_lock.ParseFromString(new_lock_value));
+    ASSERT_GT(new_lock.min_commit_ts(), resolver_commit_ts);
+    ASSERT_EQ(writes_after_new_prewrite, writes_before + 1);
+    EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+    EXPECT_EQ(resolved.error().errmsg(), "resolve commit_ts < lock.min_commit_ts");
+    EXPECT_EQ(mono_engine_->writes.load(), writes_after_new_prewrite);
+
+    auto dump = Dump();
+    ASSERT_EQ(dump.lock_keys_size(), keys_.size());
+    ASSERT_EQ(dump.data_keys_size(), keys_.size());
+    ASSERT_EQ(dump.write_keys_size(), 0);
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      EXPECT_EQ(dump.lock_keys(i).key(), keys_[i]);
+      EXPECT_EQ(dump.lock_values(i).lock_info().lock_ts(), kStartTs);
+      EXPECT_EQ(dump.lock_values(i).lock_info().primary_lock(), pending.front());
+      EXPECT_EQ(dump.data_keys(i).key(), keys_[i]);
+      EXPECT_EQ(dump.data_values(i).value(), std::string(512, keys_[i].back()));
+    }
+    EXPECT_EQ(dump.lock_values(keys_.size() - 1).lock_info().min_commit_ts(), new_lock.min_commit_ts());
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RemotePrimaryMoreThan64CompletedSameDecisionsRevalidateWithoutBusy) {
+  constexpr int kOperationCount = 65;
+  std::vector<std::string> operation_keys;
+  for (int i = 0; i < kOperationCount; ++i) {
+    operation_keys.push_back(prefix_ + "bulk-" + std::to_string(i));
+  }
+  auto initial = MakeOptimisticRemotePrewrite(operation_keys);
+  ASSERT_EQ(Call(&StoreServiceImpl::TxnPrewrite, initial).error().errcode(), pb::error::OK);
+
+  const auto writes_before = mono_engine_->writes.load();
+  std::atomic<int> snapshots{0};
+  int completed = 0;
+  raw_engine_->after_snapshot = [&] {
+    if (++snapshots != 2) return;
+    raw_engine_->after_snapshot = nullptr;
+    for (const auto& key : operation_keys) {
+      pb::store::TxnCommitRequest commit;
+      commit.set_start_ts(kStartTs);
+      commit.set_commit_ts(kCommitTs);
+      commit.add_keys(key);
+      auto response = Call(&StoreServiceImpl::TxnCommit, commit);
+      EXPECT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+      completed += response.error().errcode() == pb::error::OK ? 1 : 0;
+    }
+  };
+  auto resolved = BatchResolve(kCommitTs);
+  raw_engine_->after_snapshot = nullptr;
+
+  ASSERT_EQ(completed, kOperationCount);
+  EXPECT_EQ(resolved.error().errcode(), pb::error::OK) << resolved.ShortDebugString();
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before + kOperationCount);
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  ASSERT_EQ(dump.write_keys_size(), kOperationCount);
+  EXPECT_EQ(dump.data_keys_size(), kOperationCount);
+  for (const auto& write : dump.write_values()) {
+    EXPECT_EQ(write.write_info().start_ts(), kStartTs);
+    EXPECT_EQ(write.write_info().op(), pb::store::Op::Put);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RemotePrimaryOppositeDecisionAfterMoreThan64CompletionsIsIllegalNotBusy) {
+  constexpr int kSameDecisionCount = 65;
+  std::vector<std::string> operation_keys;
+  for (int i = 0; i < kSameDecisionCount + 1; ++i) {
+    operation_keys.push_back(prefix_ + "bulk-" + std::to_string(i));
+  }
+  auto initial = MakeOptimisticRemotePrewrite(operation_keys);
+  ASSERT_EQ(Call(&StoreServiceImpl::TxnPrewrite, initial).error().errcode(), pb::error::OK);
+
+  const auto writes_before = mono_engine_->writes.load();
+  std::atomic<int> snapshots{0};
+  int completed = 0;
+  raw_engine_->after_snapshot = [&] {
+    if (++snapshots != 2) return;
+    raw_engine_->after_snapshot = nullptr;
+    for (int i = 0; i < kSameDecisionCount; ++i) {
+      pb::store::TxnBatchRollbackRequest rollback;
+      rollback.set_start_ts(kStartTs);
+      rollback.add_keys(operation_keys[i]);
+      auto response = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+      EXPECT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+      completed += response.error().errcode() == pb::error::OK ? 1 : 0;
+    }
+    pb::store::TxnCommitRequest commit;
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    commit.add_keys(operation_keys.back());
+    auto response = Call(&StoreServiceImpl::TxnCommit, commit);
+    EXPECT_EQ(response.error().errcode(), pb::error::OK) << response.ShortDebugString();
+    completed += response.error().errcode() == pb::error::OK ? 1 : 0;
+  };
+  auto resolved = BatchResolve(0);
+  raw_engine_->after_snapshot = nullptr;
+
+  ASSERT_EQ(completed, kSameDecisionCount + 1);
+  EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+  EXPECT_NE(resolved.error().errcode(), pb::error::EREGION_UNAVAILABLE);
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before + kSameDecisionCount + 1);
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  ASSERT_EQ(dump.write_keys_size(), kSameDecisionCount + 1);
+  EXPECT_EQ(dump.data_keys_size(), 1);
+  int rollbacks = 0;
+  int commits = 0;
+  for (const auto& write : dump.write_values()) {
+    rollbacks += write.write_info().op() == pb::store::Op::Rollback ? 1 : 0;
+    commits += write.write_info().op() == pb::store::Op::Put ? 1 : 0;
+  }
+  EXPECT_EQ(rollbacks, kSameDecisionCount);
+  EXPECT_EQ(commits, 1);
+}
+
+TEST_F(TxnOrphanLockBugTest, RemotePrimaryFreshPassUnionsOriginalExactDecisionEvidence) {
+  for (bool paged : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "paged=" << paged);
+    CleanRegionCFs();
+    ResizeKeys(2);
+    auto initial = MakeOptimisticRemotePrewrite(keys_);
+    ASSERT_EQ(Call(&StoreServiceImpl::TxnPrewrite, initial).error().errcode(), pb::error::OK);
+    const auto writes_before = mono_engine_->writes.load();
+
+    std::atomic<int> snapshots{0};
+    pb::store::TxnBatchRollbackResponse original_rollback;
+    std::function<void()> on_snapshot;
+    on_snapshot = [&] {
+      const int snapshot = ++snapshots;
+      if (snapshot == 2) {
+        raw_engine_->after_snapshot = nullptr;
+        pb::store::TxnBatchRollbackRequest rollback;
+        rollback.set_start_ts(kStartTs);
+        rollback.add_keys(keys_[0]);
+        original_rollback = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+        raw_engine_->after_snapshot = on_snapshot;
+      } else if (snapshot == 3) {
+        // Original revalidation still sees keys_[1] as pending. The fresh scan
+        // sees this exact Commit, while keys_[0]'s exact Rollback exists only
+        // in the evidence carried over from the original revalidation.
+        raw_engine_->after_snapshot = nullptr;
+        pb::store::WriteInfo committed;
+        committed.set_start_ts(kStartTs);
+        committed.set_op(pb::store::Op::Put);
+        pb::common::KeyValue kv;
+        kv.set_key(mvcc::Codec::EncodeKey(keys_[1], kCommitTs));
+        kv.set_value(committed.SerializeAsString());
+        ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, kv).ok());
+      }
+    };
+    raw_engine_->after_snapshot = on_snapshot;
+    const auto old_limit = FLAGS_stream_message_max_limit_size;
+    FLAGS_stream_message_max_limit_size = paged ? 1 : 100;
+    auto resolved = BatchResolve(0);
+    FLAGS_stream_message_max_limit_size = old_limit;
+    raw_engine_->after_snapshot = nullptr;
+
+    ASSERT_EQ(original_rollback.error().errcode(), pb::error::OK) << original_rollback.ShortDebugString();
+    EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before + 1);  // Only the original key's completed rollback.
+    auto dump = Dump();
+    ASSERT_EQ(dump.lock_keys_size(), 1);
+    EXPECT_EQ(dump.lock_keys(0).key(), keys_[1]);
+    ASSERT_EQ(dump.data_keys_size(), 1);
+    EXPECT_EQ(dump.data_keys(0).key(), keys_[1]);
+    ASSERT_EQ(dump.write_keys_size(), 2);
+    for (int i = 0; i < dump.write_keys_size(); ++i) {
+      if (dump.write_keys(i).key() == keys_[0]) {
+        EXPECT_EQ(dump.write_values(i).write_info().op(), pb::store::Op::Rollback);
+      } else {
+        EXPECT_EQ(dump.write_keys(i).key(), keys_[1]);
+        EXPECT_EQ(dump.write_values(i).write_info().op(), pb::store::Op::Put);
+        EXPECT_EQ(dump.write_keys(i).commit_ts(), kCommitTs);
+      }
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RemotePrimaryFreshValidationPassRefreshesSafePointBeforeAnyPageWrite) {
+  ResizeKeys(2);
+  ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
+  const std::string delete_key = prefix_ + "3";
+  auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+  manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kStartTs}}, false);
+  const auto writes_before = mono_engine_->writes.load();
+
+  std::atomic<int> snapshots{0};
+  pb::store::TxnBatchRollbackResponse concurrent_rollback;
+  pb::store::TxnPrewriteResponse delete_prewrite;
+  std::function<void()> on_snapshot;
+  on_snapshot = [&] {
+    const int snapshot = ++snapshots;
+    if (snapshot == 2) {
+      raw_engine_->after_snapshot = nullptr;
+      manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+      pb::store::TxnPrewriteRequest request;
+      request.set_primary_lock(region_->Range(false).end_key());
+      request.set_start_ts(kStartTs);
+      request.set_lock_ttl(kLockTtlMs);
+      request.set_txn_size(4);
+      request.set_try_one_pc(false);
+      auto* mutation = request.add_mutations();
+      mutation->set_op(pb::store::Op::Delete);
+      mutation->set_key(delete_key);
+      delete_prewrite = Call(&StoreServiceImpl::TxnPrewrite, request);
+      pb::store::TxnBatchRollbackRequest rollback;
+      rollback.set_start_ts(kStartTs);
+      rollback.add_keys(keys_[1]);
+      concurrent_rollback = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+      raw_engine_->after_snapshot = on_snapshot;
+    }
+  };
+  raw_engine_->after_snapshot = on_snapshot;
+  const auto old_limit = FLAGS_stream_message_max_limit_size;
+  FLAGS_stream_message_max_limit_size = 1;
+  auto resolved = BatchResolve(0);
+  FLAGS_stream_message_max_limit_size = old_limit;
+  raw_engine_->after_snapshot = nullptr;
+
+  ASSERT_EQ(concurrent_rollback.error().errcode(), pb::error::OK) << concurrent_rollback.ShortDebugString();
+  ASSERT_EQ(delete_prewrite.error().errcode(), pb::error::OK) << delete_prewrite.ShortDebugString();
+  EXPECT_GE(snapshots.load(), 5);
+  EXPECT_EQ(resolved.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << resolved.ShortDebugString();
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before + 2);
+  auto dump = Dump();
+  ASSERT_EQ(dump.lock_keys_size(), 2);
+  EXPECT_EQ(dump.lock_keys(0).key(), keys_[0]);
+  EXPECT_EQ(dump.lock_keys(1).key(), delete_key);
+  ASSERT_EQ(dump.data_keys_size(), 1);
+  EXPECT_EQ(dump.data_keys(0).key(), keys_[0]);
+  ASSERT_EQ(dump.write_keys_size(), 1);
+  EXPECT_EQ(dump.write_keys(0).key(), keys_[1]);
+  EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Rollback);
+}
+
+TEST_F(TxnOrphanLockBugTest, ReclaimedDeleteCleansOnlyStaleLockAndPreservesSuccessor) {
+  ResizeKeys(2);
+  for (int mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE(::testing::Message() << "mode=" << mode);
+    CleanRegionCFs();
+    ASSERT_NO_FATAL_FAILURE(
+        PrepareReclaimedDelete(/*remote_primary=*/mode != 0, /*with_committed_sibling=*/true));
+    int errcode = pb::error::OK;
+    if (mode == 0) {
+      pb::store::TxnCommitRequest commit;
+      commit.set_start_ts(kStartTs);
+      commit.set_commit_ts(kCommitTs);
+      for (const auto& key : keys_) commit.add_keys(key);
+      errcode = Call(&StoreServiceImpl::TxnCommit, commit).error().errcode();
+    } else if (mode == 1) {
+      pb::store::TxnResolveLockRequest resolve;
+      resolve.set_start_ts(kStartTs);
+      resolve.set_commit_ts(kCommitTs);
+      for (const auto& key : keys_) resolve.add_keys(key);
+      errcode = Call(&StoreServiceImpl::TxnResolveLock, resolve).error().errcode();
+    } else {
+      errcode = BatchResolve(kCommitTs).error().errcode();
+    }
+    ASSERT_EQ(errcode, pb::error::OK);
+    ASSERT_NO_FATAL_FAILURE(CheckCommittedRows(0));
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, FirstDeleteCommitProceedsWhenReclamationCannotBeVerified) {
+  for (int mode = 0; mode < 3; ++mode) {
+    CleanRegionCFs();
+    ResizeKeys(1);
+    auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+    manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+    ASSERT_NO_FATAL_FAILURE(PrewriteDelete(/*remote_primary=*/mode != 0));
+    int errcode = pb::error::OK;
+    if (mode == 0) {
+      pb::store::TxnCommitRequest commit;
+      commit.set_start_ts(kStartTs);
+      commit.set_commit_ts(kCommitTs);
+      commit.add_keys(keys_.front());
+      errcode = Call(&StoreServiceImpl::TxnCommit, commit).error().errcode();
+    } else if (mode == 1) {
+      pb::store::TxnResolveLockRequest resolve;
+      resolve.set_start_ts(kStartTs);
+      resolve.set_commit_ts(kCommitTs);
+      resolve.add_keys(keys_.front());
+      errcode = Call(&StoreServiceImpl::TxnResolveLock, resolve).error().errcode();
+    } else {
+      errcode = BatchResolve(kCommitTs).error().errcode();
+    }
+    ASSERT_EQ(errcode, pb::error::OK);
+    auto dump = Dump();
+    EXPECT_EQ(dump.lock_keys_size(), 0);
+    EXPECT_EQ(dump.data_keys_size(), 0);
+    ASSERT_EQ(dump.write_keys_size(), 1);
+    EXPECT_EQ(dump.write_keys(0).commit_ts(), kCommitTs);
+    EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Delete);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RemotePrimaryRejectsUnprovenReclaimedDeleteWithoutWriting) {
+  for (int scenario = 0; scenario < 3; ++scenario) {
+    SCOPED_TRACE(::testing::Message() << "scenario=" << scenario);
+    CleanRegionCFs();
+    ResizeKeys(1);
+    auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+    if (scenario == 0) {
+      ASSERT_NO_FATAL_FAILURE(PrewriteDelete(/*remote_primary=*/true));
+      pb::common::KeyValue stale_lock;
+      stale_lock.set_key(mvcc::Codec::EncodeKey(keys_.front(), Constant::kLockVer));
+      ASSERT_TRUE(raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_lock.key(), *stale_lock.mutable_value()).ok());
+      pb::store::TxnBatchRollbackRequest rollback;
+      rollback.set_start_ts(kStartTs);
+      rollback.add_keys(keys_.front());
+      ASSERT_EQ(Call(&StoreServiceImpl::TxnBatchRollback, rollback).error().errcode(), pb::error::OK);
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_lock).ok());
+      ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_.front()));
+      std::string reclaimed;
+      ASSERT_EQ(raw_engine_->Reader()
+                    ->KvGet(Constant::kTxnWriteCF, mvcc::Codec::EncodeKey(keys_.front(), kStartTs), reclaimed)
+                    .error_code(),
+                pb::error::EKEY_NOT_FOUND);
+    } else {
+      ASSERT_NO_FATAL_FAILURE(PrepareReclaimedDelete(/*remote_primary=*/true));
+      if (scenario == 1) {
+        pb::common::KeyValue original_data;
+        original_data.set_key(mvcc::Codec::EncodeKey(keys_.front(), kStartTs));
+        original_data.set_value("original data survives");
+        ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnDataCF, original_data).ok());
+      } else {
+        manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kNewCommitTs - 1}}, false);
+      }
+    }
+    const auto before = Dump();
+    const auto writes_before = mono_engine_->writes.load();
+    auto resolved = BatchResolve(kCommitTs);
+    EXPECT_EQ(resolved.error().errcode(), scenario == 0 ? pb::error::EILLEGAL_PARAMTETERS : pb::error::EINTERNAL);
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    auto after = Dump();
+    EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+    ASSERT_EQ(after.lock_keys_size(), 1);
+    for (const auto& write : after.write_values()) {
+      EXPECT_NE(write.write_info().op(), pb::store::Op::Delete);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RolledBackReclaimedPrimaryCannotAuthorizePendingSibling) {
+  ResizeKeys(2);
+  for (auto op : {pb::store::Op::Put, pb::store::Op::Delete}) {
+    for (bool resolve : {false, true}) {
+      for (bool candidate_last : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "op=" << pb::store::Op_Name(op) << " resolve=" << resolve
+                                          << " candidate_last=" << candidate_last);
+        CleanRegionCFs();
+        pb::store::TxnPrewriteRequest prewrite;
+        prewrite.set_primary_lock(keys_[0]);
+        prewrite.set_start_ts(kStartTs);
+        prewrite.set_lock_ttl(kLockTtlMs);
+        prewrite.set_txn_size(keys_.size());
+        prewrite.set_try_one_pc(false);
+        for (const auto& key : keys_) {
+          auto* mutation = prewrite.add_mutations();
+          mutation->set_op(op);
+          mutation->set_key(key);
+          if (op == pb::store::Op::Put) mutation->set_value(std::string(512, key.back()));
+        }
+        auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+        ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+        ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+
+        pb::common::KeyValue stale_primary;
+        stale_primary.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
+        ASSERT_TRUE(
+            raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_primary.key(), *stale_primary.mutable_value()).ok());
+        pb::store::TxnBatchRollbackRequest rollback;
+        rollback.set_start_ts(kStartTs);
+        rollback.add_keys(keys_[0]);
+        ASSERT_EQ(Call(&StoreServiceImpl::TxnBatchRollback, rollback).error().errcode(), pb::error::OK);
+        ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_primary).ok());
+        ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_[0]));
+        std::string reclaimed;
+        ASSERT_EQ(raw_engine_->Reader()
+                      ->KvGet(Constant::kTxnWriteCF, mvcc::Codec::EncodeKey(keys_[0], kStartTs), reclaimed)
+                      .error_code(),
+                  pb::error::EKEY_NOT_FOUND);
+
+        const auto before = Dump();
+        const auto writes_before = mono_engine_->writes.load();
+        const auto& first = candidate_last ? keys_[1] : keys_[0];
+        const auto& second = candidate_last ? keys_[0] : keys_[1];
+        int errcode = pb::error::OK;
+        if (resolve) {
+          pb::store::TxnResolveLockRequest request;
+          request.set_start_ts(kStartTs);
+          request.set_commit_ts(kCommitTs);
+          request.add_keys(first);
+          request.add_keys(second);
+          auto response = Call(&StoreServiceImpl::TxnResolveLock, request);
+          errcode = response.error().errcode();
+          EXPECT_EQ(response.error().errmsg(), "reclaimed commit lacks exact commit evidence");
+        } else {
+          pb::store::TxnCommitRequest request;
+          request.set_start_ts(kStartTs);
+          request.set_commit_ts(kCommitTs);
+          request.add_keys(first);
+          request.add_keys(second);
+          auto response = Call(&StoreServiceImpl::TxnCommit, request);
+          errcode = response.error().errcode();
+          EXPECT_EQ(response.error().errmsg(), "reclaimed commit lacks exact commit evidence");
+        }
+        EXPECT_EQ(errcode, pb::error::EILLEGAL_PARAMTETERS);
+        EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+        EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+      }
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, ResolveMissingDecisionWithoutSuccessorVetoesPendingSibling) {
+  ResizeKeys(2);
+  ASSERT_NO_FATAL_FAILURE(Prewrite());
+  ASSERT_TRUE(raw_engine_->Writer()
+                  ->KvDelete(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer))
+                  .ok());
+  ASSERT_TRUE(
+      raw_engine_->Writer()->KvDelete(Constant::kTxnDataCF, mvcc::Codec::EncodeKey(keys_[0], kStartTs)).ok());
+  auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+  manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+
+  for (bool missing_last : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "missing_last=" << missing_last);
+    pb::store::TxnResolveLockRequest resolve;
+    resolve.set_start_ts(kStartTs);
+    resolve.set_commit_ts(0);
+    resolve.add_keys(keys_[missing_last ? 1 : 0]);
+    resolve.add_keys(keys_[missing_last ? 0 : 1]);
+    auto response = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+    EXPECT_EQ(response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << response.ShortDebugString();
+    EXPECT_EQ(response.error().errmsg(), "rollback decision may have been reclaimed by GC");
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+  }
+
+  pb::store::WriteInfo rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.set_op(pb::store::Op::Rollback);
+  pb::common::KeyValue rollback_kv;
+  rollback_kv.set_key(mvcc::Codec::EncodeKey(keys_[0], kStartTs));
+  rollback_kv.set_value(rollback.SerializeAsString());
+  ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, rollback_kv).ok());
+  pb::store::TxnResolveLockRequest resolve;
+  resolve.set_start_ts(kStartTs);
+  resolve.set_commit_ts(0);
+  resolve.add_keys(keys_[1]);
+  resolve.add_keys(keys_[0]);
+  auto resolved = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+  ASSERT_EQ(resolved.error().errcode(), pb::error::OK) << resolved.ShortDebugString();
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  EXPECT_EQ(dump.data_keys_size(), 0);
+  ASSERT_EQ(dump.write_keys_size(), 2);
+  for (const auto& write : dump.write_values()) EXPECT_EQ(write.write_info().op(), pb::store::Op::Rollback);
+}
+
+TEST_F(TxnOrphanLockBugTest, SecondaryRollbackMissingPrimaryBelowSafePointDoesNotManufactureRollback) {
+  ResizeKeys(2);
+  ASSERT_NO_FATAL_FAILURE(Prewrite());
+  ASSERT_TRUE(raw_engine_->Writer()
+                  ->KvDelete(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer))
+                  .ok());
+  ASSERT_TRUE(
+      raw_engine_->Writer()->KvDelete(Constant::kTxnDataCF, mvcc::Codec::EncodeKey(keys_[0], kStartTs)).ok());
+  auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+  manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+  pb::store::TxnBatchRollbackRequest rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.add_keys(keys_[1]);
+  auto response = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+  EXPECT_EQ(response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << response.ShortDebugString();
+  EXPECT_EQ(response.error().errmsg(), "rollback decision may have been reclaimed by GC");
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+}
+
+TEST_F(TxnOrphanLockBugTest, BatchRollbackPrevalidationSeesCandidateLockDisappear) {
+  ResizeKeys(2);
+  ASSERT_NO_FATAL_FAILURE(Prewrite(false, false, /*remote_primary=*/true));
+  auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+  manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+  std::atomic<int> snapshots{0};
+  raw_engine_->after_snapshot = [&] {
+    if (++snapshots != 1) return;
+    ASSERT_TRUE(raw_engine_->Writer()
+                    ->KvDelete(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer))
+                    .ok());
+    ASSERT_TRUE(
+        raw_engine_->Writer()->KvDelete(Constant::kTxnDataCF, mvcc::Codec::EncodeKey(keys_[0], kStartTs)).ok());
+  };
+  const auto writes_before = mono_engine_->writes.load();
+  auto response = BatchResolve(0);
+  raw_engine_->after_snapshot = nullptr;
+  EXPECT_EQ(response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << response.ShortDebugString();
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  auto dump = Dump();
+  ASSERT_EQ(dump.lock_keys_size(), 1);
+  EXPECT_EQ(dump.lock_keys(0).key(), keys_[1]);
+  ASSERT_EQ(dump.data_keys_size(), 1);
+  EXPECT_EQ(dump.data_keys(0).key(), keys_[1]);
+  EXPECT_EQ(dump.write_keys_size(), 0);
+}
+
+TEST_F(TxnOrphanLockBugTest, CommittedDeleteGcStalePrimaryLockFailsExpiredRollback) {
+  ResizeKeys(2);
+  pb::store::TxnPrewriteRequest prewrite;
+  prewrite.set_primary_lock(keys_[0]);
+  prewrite.set_start_ts(kStartTs);
+  prewrite.set_lock_ttl(kLockTtlMs);
+  prewrite.set_txn_size(keys_.size());
+  prewrite.set_try_one_pc(false);
+  auto* primary = prewrite.add_mutations();
+  primary->set_op(pb::store::Op::Delete);
+  primary->set_key(keys_[0]);
+  auto* secondary = prewrite.add_mutations();
+  secondary->set_op(pb::store::Op::Put);
+  secondary->set_key(keys_[1]);
+  secondary->set_value(std::string(512, keys_[1].back()));
+  auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+  ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+  ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+
+  pb::common::KeyValue stale_primary;
+  stale_primary.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
+  ASSERT_TRUE(
+      raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_primary.key(), *stale_primary.mutable_value()).ok());
+  pb::store::TxnCommitRequest commit;
+  commit.set_start_ts(kStartTs);
+  commit.set_commit_ts(kCommitTs);
+  commit.add_keys(keys_[0]);
+  auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+  ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+  ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_primary).ok());
+  ASSERT_NO_FATAL_FAILURE(RunGc());
+  std::string reclaimed;
+  ASSERT_EQ(raw_engine_->Reader()
+                ->KvGet(Constant::kTxnWriteCF, mvcc::Codec::EncodeKey(keys_[0], kCommitTs), reclaimed)
+                .error_code(),
+            pb::error::EKEY_NOT_FOUND);
+
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+  auto status = CheckExpiredPrimary();
+  EXPECT_EQ(status.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << status.ShortDebugString();
+  EXPECT_EQ(status.error().errmsg(), "rollback decision may have been reclaimed by GC");
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  const auto after = Dump();
+  EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+  ASSERT_EQ(after.lock_keys_size(), 2);
+  ASSERT_EQ(after.data_keys_size(), 1);
+  EXPECT_EQ(after.data_values(0).value(), std::string(512, keys_[1].back()));
+  for (const auto& write : after.write_values()) EXPECT_NE(write.write_info().op(), pb::store::Op::Rollback);
+}
+
+TEST_F(TxnOrphanLockBugTest, AsyncSecondaryDeleteGcVetoesExpiredPrimaryRollback) {
+  ResizeKeys(2);
+  pb::store::TxnPrewriteRequest prewrite;
+  prewrite.set_primary_lock(keys_[0]);
+  prewrite.set_start_ts(kStartTs);
+  prewrite.set_lock_ttl(kLockTtlMs);
+  prewrite.set_txn_size(keys_.size());
+  prewrite.set_use_async_commit(true);
+  prewrite.set_min_commit_ts(kStartTs + 10);
+  prewrite.add_secondaries(keys_[1]);
+  auto* primary = prewrite.add_mutations();
+  primary->set_op(pb::store::Op::Put);
+  primary->set_key(keys_[0]);
+  primary->set_value(std::string(512, keys_[0].back()));
+  auto* secondary = prewrite.add_mutations();
+  secondary->set_op(pb::store::Op::Delete);
+  secondary->set_key(keys_[1]);
+  auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+  ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+  ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+
+  pb::store::TxnCommitRequest commit;
+  commit.set_start_ts(kStartTs);
+  commit.set_commit_ts(kCommitTs);
+  commit.add_keys(keys_[1]);
+  auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+  ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+  ASSERT_NO_FATAL_FAILURE(RunGc());
+  std::string reclaimed;
+  ASSERT_EQ(raw_engine_->Reader()
+                ->KvGet(Constant::kTxnWriteCF, mvcc::Codec::EncodeKey(keys_[1], kCommitTs), reclaimed)
+                .error_code(),
+            pb::error::EKEY_NOT_FOUND);
+
+  const auto before = Dump();
+  const auto writes_before = mono_engine_->writes.load();
+  pb::store::TxnCheckTxnStatusRequest check;
+  check.set_primary_key(keys_[0]);
+  check.set_lock_ts(kStartTs);
+  check.set_caller_start_ts(kReadTs);
+  check.set_current_ts(kReadTs);
+  check.set_force_sync_commit(true);
+  check.set_rollback_if_not_exist(true);
+  auto status = Call(&StoreServiceImpl::TxnCheckTxnStatus, check);
+  EXPECT_EQ(status.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << status.ShortDebugString();
+  EXPECT_EQ(status.error().errmsg(), "rollback decision may have been reclaimed by GC");
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+}
+
+TEST_F(TxnOrphanLockBugTest, AsyncSecondaryDeleteGcReplacedByMatchingLockVetoesEveryRollback) {
+  ResizeKeys(2);
+  pb::store::TxnPrewriteRequest prewrite;
+  prewrite.set_primary_lock(keys_[0]);
+  prewrite.set_start_ts(kStartTs);
+  prewrite.set_lock_ttl(kLockTtlMs);
+  prewrite.set_txn_size(keys_.size());
+  prewrite.set_use_async_commit(true);
+  prewrite.set_min_commit_ts(kStartTs + 10);
+  prewrite.add_secondaries(keys_[1]);
+  auto* primary = prewrite.add_mutations();
+  primary->set_op(pb::store::Op::Put);
+  primary->set_key(keys_[0]);
+  primary->set_value(std::string(512, keys_[0].back()));
+  auto* secondary = prewrite.add_mutations();
+  secondary->set_op(pb::store::Op::Delete);
+  secondary->set_key(keys_[1]);
+  auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+  ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+  ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+
+  pb::store::TxnCommitRequest commit;
+  commit.set_start_ts(kStartTs);
+  commit.set_commit_ts(kCommitTs);
+  commit.add_keys(keys_[1]);
+  auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+  ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+  ASSERT_NO_FATAL_FAILURE(RunGc());
+  std::string reclaimed;
+  ASSERT_EQ(raw_engine_->Reader()
+                ->KvGet(Constant::kTxnWriteCF, mvcc::Codec::EncodeKey(keys_[1], kCommitTs), reclaimed)
+                .error_code(),
+            pb::error::EKEY_NOT_FOUND);
+
+  // A same-start pure lock is not the missing mutation lock and cannot prove
+  // that the reclaimed Delete was rolled back rather than committed.
+  pb::store::LockInfo replacement;
+  replacement.set_key(keys_[1]);
+  replacement.set_primary_lock(keys_[0]);
+  replacement.set_lock_ts(kStartTs);
+  replacement.set_lock_type(pb::store::Op::Lock);
+  replacement.set_lock_ttl(kLockTtlMs);
+  pb::common::KeyValue replacement_kv;
+  replacement_kv.set_key(mvcc::Codec::EncodeKey(keys_[1], Constant::kLockVer));
+  replacement_kv.set_value(replacement.SerializeAsString());
+  ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, replacement_kv).ok());
+
+  const auto before = Dump();
+  ASSERT_EQ(before.lock_keys_size(), 2);
+  ASSERT_EQ(before.data_keys_size(), 1);
+  ASSERT_EQ(before.write_keys_size(), 0);
+  const auto writes_before = mono_engine_->writes.load();
+  auto expect_rejected = [&](const auto& response) {
+    EXPECT_EQ(response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << response.ShortDebugString();
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+  };
+
+  pb::store::TxnResolveLockRequest resolve;
+  resolve.set_start_ts(kStartTs);
+  resolve.set_commit_ts(0);
+  resolve.add_keys(keys_[0]);
+  expect_rejected(Call(&StoreServiceImpl::TxnResolveLock, resolve));
+
+  pb::store::TxnBatchRollbackRequest rollback;
+  rollback.set_start_ts(kStartTs);
+  rollback.add_keys(keys_[0]);
+  expect_rejected(Call(&StoreServiceImpl::TxnBatchRollback, rollback));
+
+  for (bool paged : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "paged=" << paged);
+    const auto old_limit = FLAGS_stream_message_max_limit_size;
+    FLAGS_stream_message_max_limit_size = paged ? 1 : 100;
+    auto response = BatchResolve(0);
+    FLAGS_stream_message_max_limit_size = old_limit;
+    expect_rejected(response);
+  }
+
+  pb::store::TxnCheckTxnStatusRequest check;
+  check.set_primary_key(keys_[0]);
+  check.set_lock_ts(kStartTs);
+  check.set_caller_start_ts(kReadTs);
+  check.set_current_ts(kReadTs);
+  check.set_force_sync_commit(true);
+  check.set_rollback_if_not_exist(true);
+  expect_rejected(Call(&StoreServiceImpl::TxnCheckTxnStatus, check));
+}
+
+TEST_F(TxnOrphanLockBugTest, ExpiredReclaimedAsyncPrimaryReturnsSecondaryCommitEvidence) {
+  ResizeKeys(2);
+  auto prewrite = MakeAsyncPrewrite(keys_);
+  auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+  ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+  ASSERT_EQ(prewritten.txn_result_size(), 0);
+
+  pb::store::TxnCommitRequest commit;
+  commit.set_start_ts(kStartTs);
+  commit.set_commit_ts(kCommitTs);
+  commit.add_keys(keys_[1]);
+  auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+  ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+  ASSERT_EQ(committed.txn_result().ByteSizeLong(), 0);
+
+  // The primary's decision and prewrite data have been reclaimed, while its
+  // stale lock and an exact committed secondary still survive.
+  ASSERT_TRUE(
+      raw_engine_->Writer()->KvDelete(Constant::kTxnDataCF, mvcc::Codec::EncodeKey(keys_[0], kStartTs)).ok());
+  ASSERT_NO_FATAL_FAILURE(OverwriteAndGc(keys_[0]));
+  ASSERT_EQ(Dump().lock_keys_size(), 1);
+
+  pb::store::TxnCheckTxnStatusRequest check;
+  check.set_primary_key(keys_[0]);
+  check.set_lock_ts(kStartTs);
+  check.set_caller_start_ts(kReadTs);
+  check.set_current_ts(kReadTs);
+  check.set_force_sync_commit(true);
+  check.set_rollback_if_not_exist(true);
+  auto status = Call(&StoreServiceImpl::TxnCheckTxnStatus, check);
+  ASSERT_EQ(status.error().errcode(), pb::error::OK) << status.ShortDebugString();
+  EXPECT_EQ(status.commit_ts(), kCommitTs);
+  EXPECT_EQ(status.action(), pb::store::Action::LockNotExistDoNothing);
+  EXPECT_EQ(status.lock_ttl(), 0);
+  EXPECT_FALSE(status.txn_result().has_locked());
+
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  ASSERT_EQ(dump.write_keys_size(), 2);
+  for (const auto& write : dump.write_values()) {
+    EXPECT_NE(write.write_info().op(), pb::store::Op::Rollback);
+  }
+  bool found_secondary_commit = false;
+  bool found_primary_successor = false;
+  for (int i = 0; i < dump.write_keys_size(); ++i) {
+    if (dump.write_keys(i).key() == keys_[1]) {
+      found_secondary_commit = true;
+      EXPECT_EQ(dump.write_keys(i).commit_ts(), kCommitTs);
+      EXPECT_EQ(dump.write_values(i).write_info().start_ts(), kStartTs);
+      EXPECT_EQ(dump.write_values(i).write_info().op(), pb::store::Op::Put);
+    } else {
+      ASSERT_EQ(dump.write_keys(i).key(), keys_[0]);
+      found_primary_successor = true;
+      EXPECT_EQ(dump.write_keys(i).commit_ts(), kNewCommitTs);
+      EXPECT_EQ(dump.write_values(i).write_info().start_ts(), kNewStartTs);
+    }
+  }
+  EXPECT_TRUE(found_secondary_commit);
+  EXPECT_TRUE(found_primary_successor);
+}
+
+TEST_F(TxnOrphanLockBugTest, ExpiredPendingNonInlinePutBelowSafePointStillRollsBack) {
+  ResizeKeys(1);
+  ASSERT_NO_FATAL_FAILURE(Prewrite());
+  auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+  manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+  auto status = CheckExpiredPrimary();
+  ASSERT_EQ(status.error().errcode(), pb::error::OK) << status.ShortDebugString();
+  EXPECT_EQ(status.action(), pb::store::Action::TTLExpireRollback);
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 0);
+  EXPECT_EQ(dump.data_keys_size(), 0);
+  ASSERT_EQ(dump.write_keys_size(), 1);
+  EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Rollback);
+}
+
+TEST_F(TxnOrphanLockBugTest, HotReplacementLockCannotHideCommittedOrAmbiguousRollback) {
+  ResizeKeys(1);
+  for (bool committed : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "committed=" << committed);
+    CleanRegionCFs();
+    pb::store::LockInfo replacement;
+    replacement.set_key(keys_[0]);
+    replacement.set_primary_lock(keys_[0]);
+    replacement.set_lock_ts(kNewStartTs);
+    replacement.set_lock_type(pb::store::Op::Lock);
+    pb::common::KeyValue lock_kv;
+    lock_kv.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
+    lock_kv.set_value(replacement.SerializeAsString());
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, lock_kv).ok());
+    if (committed) {
+      pb::store::WriteInfo write;
+      write.set_start_ts(kStartTs);
+      write.set_op(pb::store::Op::Put);
+      write.set_short_value("committed");
+      pb::common::KeyValue write_kv;
+      write_kv.set_key(mvcc::Codec::EncodeKey(keys_[0], kCommitTs));
+      write_kv.set_value(write.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, write_kv).ok());
+    }
+    auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+    manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+    const auto before = Dump();
+    const auto writes_before = mono_engine_->writes.load();
+
+    pb::store::TxnBatchRollbackRequest batch;
+    batch.set_start_ts(kStartTs);
+    batch.add_keys(keys_[0]);
+    auto batch_response = Call(&StoreServiceImpl::TxnBatchRollback, batch);
+    EXPECT_EQ(batch_response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS) << batch_response.ShortDebugString();
+    EXPECT_EQ(batch_response.error().errmsg(),
+              committed ? "cannot rollback already committed transaction" : "rollback decision may have been reclaimed by GC");
+
+    pb::store::TxnPessimisticRollbackRequest pessimistic;
+    pessimistic.set_start_ts(kStartTs);
+    pessimistic.set_for_update_ts(kStartTs + 1);
+    pessimistic.add_keys(keys_[0]);
+    auto pessimistic_response = Call(&StoreServiceImpl::TxnPessimisticRollback, pessimistic);
+    EXPECT_EQ(pessimistic_response.error().errcode(), pb::error::EILLEGAL_PARAMTETERS)
+        << pessimistic_response.ShortDebugString();
+    EXPECT_EQ(pessimistic_response.error().errmsg(),
+              committed ? "cannot rollback already committed transaction" : "rollback decision may have been reclaimed by GC");
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, PessimisticCommitIgnoresWriteOlderThanCommitTs) {
+  ResizeKeys(1);
+  for (auto op : {pb::store::Op::Put, pb::store::Op::Delete}) {
+    for (bool resolve : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "op=" << pb::store::Op_Name(op) << " resolve=" << resolve);
+      CleanRegionCFs();
+      constexpr int64_t kForUpdateTs = kStartTs + 20;
+      pb::store::TxnPessimisticLockRequest acquire;
+      acquire.set_primary_lock(keys_[0]);
+      acquire.set_start_ts(kStartTs);
+      acquire.set_lock_ttl(kLockTtlMs);
+      acquire.set_for_update_ts(kForUpdateTs);
+      auto* lock = acquire.add_mutations();
+      lock->set_op(pb::store::Op::Lock);
+      lock->set_key(keys_[0]);
+      auto acquired = Call(&StoreServiceImpl::TxnPessimisticLock, acquire);
+      ASSERT_EQ(acquired.error().errcode(), pb::error::OK) << acquired.ShortDebugString();
+      ASSERT_EQ(acquired.txn_result_size(), 0) << acquired.ShortDebugString();
+
+      pb::store::TxnPrewriteRequest prewrite;
+      prewrite.set_primary_lock(keys_[0]);
+      prewrite.set_start_ts(kStartTs);
+      prewrite.set_lock_ttl(kLockTtlMs);
+      prewrite.set_txn_size(1);
+      prewrite.set_try_one_pc(false);
+      prewrite.add_pessimistic_checks(pb::store::TxnPrewriteRequest::DO_PESSIMISTIC_CHECK);
+      auto* check = prewrite.add_for_update_ts_checks();
+      check->set_index(0);
+      check->set_expected_for_update_ts(kForUpdateTs);
+      auto* mutation = prewrite.add_mutations();
+      mutation->set_op(op);
+      mutation->set_key(keys_[0]);
+      if (op == pb::store::Op::Put) mutation->set_value(std::string(512, keys_[0].back()));
+      auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+      ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+      ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+
+      // T2 started after T1 and committed before T1's requested commit_ts. It
+      // is a write conflict for prewrite, but not a successor of this commit.
+      pb::store::WriteInfo older;
+      older.set_start_ts(kStartTs + 5);
+      older.set_op(pb::store::Op::Put);
+      older.set_short_value("older");
+      pb::common::KeyValue older_kv;
+      older_kv.set_key(mvcc::Codec::EncodeKey(keys_[0], kStartTs + 10));
+      older_kv.set_value(older.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, older_kv).ok());
+      auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+      manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+
+      int errcode = pb::error::OK;
+      if (resolve) {
+        pb::store::TxnResolveLockRequest request;
+        request.set_start_ts(kStartTs);
+        request.set_commit_ts(kCommitTs);
+        request.add_keys(keys_[0]);
+        errcode = Call(&StoreServiceImpl::TxnResolveLock, request).error().errcode();
+      } else {
+        pb::store::TxnCommitRequest request;
+        request.set_start_ts(kStartTs);
+        request.set_commit_ts(kCommitTs);
+        request.add_keys(keys_[0]);
+        errcode = Call(&StoreServiceImpl::TxnCommit, request).error().errcode();
+      }
+      ASSERT_EQ(errcode, pb::error::OK);
+      auto dump = Dump();
+      EXPECT_EQ(dump.lock_keys_size(), 0);
+      ASSERT_EQ(dump.write_keys_size(), 2);
+      EXPECT_EQ(dump.write_keys(0).commit_ts(), kCommitTs);
+      EXPECT_EQ(dump.write_keys(1).commit_ts(), kStartTs + 10);
+      EXPECT_EQ(dump.write_values(0).write_info().op(), op);
+      auto scan = Scan();
+      ASSERT_EQ(scan.error().errcode(), pb::error::OK);
+      ASSERT_EQ(scan.kvs_size(), op == pb::store::Op::Put ? 1 : 0);
+      if (op == pb::store::Op::Put) EXPECT_EQ(scan.kvs(0).value(), std::string(512, keys_[0].back()));
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RollbackResolveWithCommitEvidencePreservesPendingPessimisticWrites) {
+  for (bool paged : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "paged=" << paged);
+    CleanRegionCFs();
+    ResizeKeys(3);
+    ASSERT_NO_FATAL_FAILURE(Prewrite(/*inline_secondaries=*/false, /*pessimistic=*/true));
+
+    pb::common::KeyValue stale_primary;
+    stale_primary.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
+    ASSERT_TRUE(
+        raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_primary.key(), *stale_primary.mutable_value()).ok());
+    pb::store::TxnCommitRequest commit;
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    commit.add_keys(keys_[0]);
+    auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_primary).ok());
+
+    // These writes are newer than the pending transaction but older than its
+    // final commit_ts. They do not prove that the pending values were reclaimed.
+    for (int i = 1; i < 3; ++i) {
+      pb::store::WriteInfo older;
+      older.set_start_ts(kStartTs + 5);
+      older.set_op(pb::store::Op::Put);
+      older.set_short_value("older transaction");
+      pb::common::KeyValue write;
+      write.set_key(mvcc::Codec::EncodeKey(keys_[i], kStartTs + 10));
+      write.set_value(older.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, write).ok());
+    }
+    auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+    manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kReadTs}}, false);
+
+    auto resolve = [&](int64_t commit_ts) {
+      if (paged) {
+        const auto old_limit = FLAGS_stream_message_max_limit_size;
+        FLAGS_stream_message_max_limit_size = 1;
+        auto response = BatchResolve(commit_ts);
+        FLAGS_stream_message_max_limit_size = old_limit;
+        return response;
+      }
+      pb::store::TxnResolveLockRequest request;
+      request.set_start_ts(kStartTs);
+      request.set_commit_ts(commit_ts);
+      for (const auto& key : keys_) request.add_keys(key);
+      return Call(&StoreServiceImpl::TxnResolveLock, request);
+    };
+
+    const auto before = Dump();
+    const auto writes_before = mono_engine_->writes.load();
+    auto rejected = resolve(0);
+    EXPECT_EQ(rejected.error().errcode(), pb::error::EINTERNAL) << rejected.ShortDebugString();
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+
+    // Failing closed must not turn the pending writes into an implicit rollback.
+    // A later commit-style resolution can still commit them at the newer TSO.
+    auto resolved = resolve(kCommitTs);
+    ASSERT_EQ(resolved.error().errcode(), pb::error::OK) << resolved.ShortDebugString();
+    ASSERT_EQ(resolved.txn_result().ByteSizeLong(), 0);
+    auto dump = Dump();
+    EXPECT_EQ(dump.lock_keys_size(), 0);
+    EXPECT_EQ(dump.data_keys_size(), 3);
+    ASSERT_EQ(dump.write_keys_size(), 5);
+    int committed_writes = 0;
+    int older_writes = 0;
+    for (int i = 0; i < dump.write_keys_size(); ++i) {
+      EXPECT_NE(dump.write_values(i).write_info().op(), pb::store::Op::Rollback);
+      if (dump.write_keys(i).commit_ts() == kCommitTs) {
+        ++committed_writes;
+        EXPECT_EQ(dump.write_values(i).write_info().start_ts(), kStartTs);
+      } else {
+        ++older_writes;
+        EXPECT_EQ(dump.write_keys(i).commit_ts(), kStartTs + 10);
+        EXPECT_EQ(dump.write_values(i).write_info().short_value(), "older transaction");
+      }
+    }
+    EXPECT_EQ(committed_writes, 3);
+    EXPECT_EQ(older_writes, 2);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, RollbackResolveRejectsUnverifiedSuccessorWithoutMutation) {
+  for (bool original_data_present : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "original_data_present=" << original_data_present);
+    CleanRegionCFs();
+    ResizeKeys(2);
+    ASSERT_NO_FATAL_FAILURE(Prewrite());
+    pb::common::KeyValue stale_primary;
+    stale_primary.set_key(mvcc::Codec::EncodeKey(keys_[0], Constant::kLockVer));
+    ASSERT_TRUE(
+        raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_primary.key(), *stale_primary.mutable_value()).ok());
+    pb::store::TxnCommitRequest commit;
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    commit.add_keys(keys_[0]);
+    auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_primary).ok());
+
+    pb::store::WriteInfo successor;
+    successor.set_start_ts(kNewStartTs);
+    successor.set_op(pb::store::Op::Put);
+    successor.set_short_value("successor");
+    pb::common::KeyValue successor_write;
+    successor_write.set_key(mvcc::Codec::EncodeKey(keys_[1], kNewCommitTs));
+    successor_write.set_value(successor.SerializeAsString());
+    ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, successor_write).ok());
+    if (!original_data_present) {
+      ASSERT_TRUE(raw_engine_->Writer()
+                      ->KvDelete(Constant::kTxnDataCF, mvcc::Codec::EncodeKey(keys_[1], kStartTs))
+                      .ok());
+    }
+    auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+    manager->SetGcFlagAndSafePointTs(
+        {{region_->Definition().tenant_id(), original_data_present ? kReadTs : kNewCommitTs - 1}}, false);
+
+    const auto before = Dump();
+    const auto writes_before = mono_engine_->writes.load();
+    pb::store::TxnResolveLockRequest resolve;
+    resolve.set_start_ts(kStartTs);
+    resolve.set_commit_ts(0);
+    for (const auto& key : keys_) resolve.add_keys(key);
+    auto rejected = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+    EXPECT_EQ(rejected.error().errcode(), pb::error::EINTERNAL) << rejected.ShortDebugString();
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+
+    const auto old_limit = FLAGS_stream_message_max_limit_size;
+    FLAGS_stream_message_max_limit_size = 1;
+    auto paged = BatchResolve(0);
+    FLAGS_stream_message_max_limit_size = old_limit;
+    EXPECT_EQ(paged.error().errcode(), pb::error::EINTERNAL) << paged.ShortDebugString();
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, DirectCommitAndResolveRejectDifferentStartAtSameCommitTs) {
+  ResizeKeys(1);
+  constexpr int64_t kBoundaryCommitTs = kStartTs + 1;
+  constexpr int64_t kOtherStartTs = kStartTs - 1;
+  for (auto op : {pb::store::Op::Put, pb::store::Op::Delete}) {
+    for (bool use_resolve : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "op=" << pb::store::Op_Name(op) << " use_resolve=" << use_resolve);
+      CleanRegionCFs();
+      if (op == pb::store::Op::Put) {
+        ASSERT_NO_FATAL_FAILURE(Prewrite());
+      } else {
+        ASSERT_NO_FATAL_FAILURE(PrewriteDelete(/*remote_primary=*/false));
+      }
+
+      pb::store::WriteInfo other;
+      other.set_start_ts(kOtherStartTs);
+      other.set_op(pb::store::Op::Put);
+      other.set_short_value("other transaction");
+      pb::common::KeyValue other_write;
+      other_write.set_key(mvcc::Codec::EncodeKey(keys_[0], kBoundaryCommitTs));
+      other_write.set_value(other.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, other_write).ok());
+
+      const auto before = Dump();
+      const auto writes_before = mono_engine_->writes.load();
+      int errcode = pb::error::OK;
+      if (use_resolve) {
+        pb::store::TxnResolveLockRequest resolve;
+        resolve.set_start_ts(kStartTs);
+        resolve.set_commit_ts(kBoundaryCommitTs);
+        resolve.add_keys(keys_[0]);
+        auto resolved = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+        errcode = resolved.error().errcode();
+      } else {
+        pb::store::TxnCommitRequest commit;
+        commit.set_start_ts(kStartTs);
+        commit.set_commit_ts(kBoundaryCommitTs);
+        commit.add_keys(keys_[0]);
+        auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+        errcode = committed.error().errcode();
+      }
+
+      EXPECT_EQ(errcode, pb::error::EILLEGAL_PARAMTETERS);
+      EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+      const auto after = Dump();
+      EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+      ASSERT_EQ(after.write_keys_size(), 1);
+      EXPECT_EQ(after.write_keys(0).commit_ts(), kBoundaryCommitTs);
+      EXPECT_EQ(after.write_values(0).write_info().start_ts(), kOtherStartTs);
+      EXPECT_EQ(after.write_values(0).write_info().short_value(), "other transaction");
+      EXPECT_EQ(after.lock_keys_size(), 1);
+      EXPECT_EQ(after.data_keys_size(), op == pb::store::Op::Put ? 1 : 0);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, AsyncSecondaryCommitTsCollisionRejectsDirectCommitAndResolve) {
+  ResizeKeys(2);
+  constexpr int64_t kOtherStartTs = kStartTs + 1;
+  for (bool exact_collision : {false, true}) {
+    for (bool use_resolve : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "exact_collision=" << exact_collision << " use_resolve=" << use_resolve);
+      CleanRegionCFs();
+      auto prewrite = MakeAsyncPrewrite(keys_);
+      auto prewritten = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+      ASSERT_EQ(prewritten.error().errcode(), pb::error::OK) << prewritten.ShortDebugString();
+      ASSERT_EQ(prewritten.txn_result_size(), 0) << prewritten.ShortDebugString();
+      ASSERT_GT(prewritten.min_commit_ts(), kStartTs);
+      const int64_t commit_ts = prewritten.min_commit_ts();
+
+      const int64_t other_commit_ts = exact_collision ? commit_ts : commit_ts - 1;
+      pb::store::WriteInfo other;
+      other.set_start_ts(kOtherStartTs);
+      other.set_op(pb::store::Op::Put);
+      other.set_short_value("other transaction");
+      pb::common::KeyValue other_write;
+      other_write.set_key(mvcc::Codec::EncodeKey(keys_[1], other_commit_ts));
+      other_write.set_value(other.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, other_write).ok());
+
+      const auto before = Dump();
+      const auto writes_before = mono_engine_->writes.load();
+      int errcode = pb::error::OK;
+      std::string error_detail;
+      if (use_resolve) {
+        pb::store::TxnResolveLockRequest resolve;
+        resolve.set_start_ts(kStartTs);
+        resolve.set_commit_ts(commit_ts);
+        resolve.add_keys(keys_[0]);
+        auto resolved = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+        errcode = resolved.error().errcode();
+        error_detail = resolved.ShortDebugString();
+      } else {
+        pb::store::TxnCommitRequest commit;
+        commit.set_start_ts(kStartTs);
+        commit.set_commit_ts(commit_ts);
+        commit.add_keys(keys_[0]);
+        auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+        errcode = committed.error().errcode();
+        error_detail = committed.ShortDebugString();
+      }
+
+      if (exact_collision) {
+        EXPECT_EQ(errcode, pb::error::EILLEGAL_PARAMTETERS);
+        EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+        const auto after = Dump();
+        EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+        ASSERT_EQ(after.write_keys_size(), 1);
+        EXPECT_EQ(after.write_keys(0).key(), keys_[1]);
+        EXPECT_EQ(after.write_keys(0).commit_ts(), commit_ts);
+        EXPECT_EQ(after.write_values(0).write_info().start_ts(), kOtherStartTs);
+        EXPECT_EQ(after.write_values(0).write_info().short_value(), "other transaction");
+        EXPECT_EQ(after.lock_keys_size(), 2);
+        EXPECT_EQ(after.data_keys_size(), 2);
+        continue;
+      }
+
+      // An older secondary write does not collide with the requested commit_ts.
+      ASSERT_EQ(errcode, pb::error::OK) << error_detail;
+      EXPECT_EQ(mono_engine_->writes.load(), writes_before + 1);
+      auto dump = Dump();
+      ASSERT_EQ(dump.lock_keys_size(), 1);
+      EXPECT_EQ(dump.lock_keys(0).key(), keys_[1]);
+      ASSERT_EQ(dump.data_keys_size(), 2);
+      ASSERT_EQ(dump.write_keys_size(), 2);
+      bool found_primary = false;
+      bool found_other = false;
+      for (int i = 0; i < dump.write_keys_size(); ++i) {
+        if (dump.write_keys(i).key() == keys_[0]) {
+          found_primary = true;
+          EXPECT_EQ(dump.write_keys(i).commit_ts(), commit_ts);
+          EXPECT_EQ(dump.write_values(i).write_info().start_ts(), kStartTs);
+          EXPECT_EQ(dump.write_values(i).write_info().op(), pb::store::Op::Put);
+        } else {
+          ASSERT_EQ(dump.write_keys(i).key(), keys_[1]);
+          found_other = true;
+          EXPECT_EQ(dump.write_keys(i).commit_ts(), other_commit_ts);
+          EXPECT_EQ(dump.write_values(i).write_info().start_ts(), kOtherStartTs);
+          EXPECT_EQ(dump.write_values(i).write_info().short_value(), "other transaction");
+        }
+      }
+      EXPECT_TRUE(found_primary);
+      EXPECT_TRUE(found_other);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, LaterWriteFailsClosedDespiteOriginalDataAndLaggingSafePoint) {
+  ResizeKeys(1);
+  for (auto op : {pb::store::Op::Put, pb::store::Op::Delete}) {
+    for (bool resolve : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "op=" << pb::store::Op_Name(op) << " resolve=" << resolve);
+      CleanRegionCFs();
+      if (op == pb::store::Op::Put) {
+        ASSERT_NO_FATAL_FAILURE(Prewrite());
+      } else {
+        ASSERT_NO_FATAL_FAILURE(PrewriteDelete(/*remote_primary=*/false));
+      }
+      pb::store::WriteInfo newer;
+      newer.set_start_ts(kNewStartTs);
+      newer.set_op(pb::store::Op::Put);
+      newer.set_short_value("newer");
+      pb::common::KeyValue newer_kv;
+      newer_kv.set_key(mvcc::Codec::EncodeKey(keys_[0], kNewCommitTs));
+      newer_kv.set_value(newer.SerializeAsString());
+      ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, newer_kv).ok());
+      auto manager = Server::GetInstance().GetStoreMetaManager()->GetGCSafePointManager();
+      manager->SetGcFlagAndSafePointTs({{region_->Definition().tenant_id(), kNewCommitTs - 1}}, false);
+      const auto before = Dump();
+      const auto writes_before = mono_engine_->writes.load();
+
+      int errcode = pb::error::OK;
+      if (resolve) {
+        pb::store::TxnResolveLockRequest request;
+        request.set_start_ts(kStartTs);
+        request.set_commit_ts(kCommitTs);
+        request.add_keys(keys_[0]);
+        errcode = Call(&StoreServiceImpl::TxnResolveLock, request).error().errcode();
+      } else {
+        pb::store::TxnCommitRequest request;
+        request.set_start_ts(kStartTs);
+        request.set_commit_ts(kCommitTs);
+        request.add_keys(keys_[0]);
+        errcode = Call(&StoreServiceImpl::TxnCommit, request).error().errcode();
+      }
+      EXPECT_EQ(errcode, pb::error::EINTERNAL);
+      EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+      EXPECT_EQ(DumpCfContent(Dump()), DumpCfContent(before));
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, MergingRegionReleasesInRegionPrimaryLatches) {
+  ResizeKeys(1);
+  ASSERT_NO_FATAL_FAILURE(Prewrite());
+  region_->SetState(pb::common::StoreRegionState::MERGING);
+  const auto writes_before = mono_engine_->writes.load();
+  std::unique_ptr<LatchContext> latches;
+  auto status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region_, region_->Epoch(), keys_, "", true,
+                                                                   kStartTs, latches);
+  EXPECT_EQ(status.error_code(), pb::error::EREGION_MERGEING);
+  EXPECT_EQ(latches, nullptr);
+  if (latches) ServiceHelper::LatchesRelease(*latches);
+  region_->SetState(pb::common::StoreRegionState::NORMAL);
+  status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region_, region_->Epoch(), keys_, "", true, kStartTs,
+                                                              latches);
+  ASSERT_TRUE(status.ok()) << status.error_str();
+  ASSERT_NE(latches, nullptr);
+  ServiceHelper::LatchesRelease(*latches);
+  latches.reset();
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 1);
+  EXPECT_EQ(dump.data_keys_size(), 1);
+  EXPECT_EQ(dump.write_keys_size(), 0);
+}
+
+TEST_F(TxnOrphanLockBugTest, BatchResolveRejectsRegionChangeBeforeAcceptingEmptyPage) {
+  for (int scenario = 0; scenario < 3; ++scenario) {
+    CleanRegionCFs();
+    ResizeKeys(1);
+    ASSERT_NO_FATAL_FAILURE(Prewrite());
+    pb::store::TxnCommitRequest commit;
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    commit.add_keys(keys_.front());
+    auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+    ASSERT_EQ(Dump().lock_keys_size(), 0);
+
+    const auto original_epoch = region_->Epoch();
+    const auto original_range = region_->Range(false);
+    const auto writes_before = mono_engine_->writes.load();
+    std::atomic<int> snapshots{0};
+    raw_engine_->before_snapshot = [&] {
+      if (++snapshots != 1) return;
+      if (scenario == 0) {
+        auto shrunk = original_range;
+        shrunk.set_start_key(keys_.front() + '\0');
+        region_->SetEpochVersionAndRange(original_epoch.version() + 1, shrunk);
+      } else if (scenario == 1) {
+        region_->SetState(pb::common::StoreRegionState::TOMBSTONE);
+      } else {
+        auto inverted = original_range;
+        inverted.set_start_key(original_range.end_key());
+        inverted.set_end_key(original_range.start_key());
+        region_->SetEpochVersionAndRange(original_epoch.version(), inverted);
+      }
+    };
+    auto resolved = BatchResolve(kCommitTs);  // A real, fully committed txn_info with an empty lock scan.
+    raw_engine_->before_snapshot = nullptr;
+    region_->SetState(pb::common::StoreRegionState::NORMAL);
+    region_->SetEpochVersionAndRange(original_epoch.version(), original_range);
+
+    const auto expected = scenario == 0   ? pb::error::EREGION_VERSION
+                          : scenario == 1 ? pb::error::EREGION_TOMBSTONE
+                                          : pb::error::ERANGE_INVALID;
+    EXPECT_EQ(resolved.error().errcode(), expected);
+    EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+    auto dump = Dump();
+    EXPECT_EQ(dump.lock_keys_size(), 0);
+    ASSERT_EQ(dump.write_keys_size(), 1);
+    EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Put);
+    EXPECT_EQ(dump.data_keys_size(), 1);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, EmptyResolveRejectsTombstoneRegionWithoutMutation) {
+  ResizeKeys(1);
+  ASSERT_NO_FATAL_FAILURE(Prewrite());
+  region_->SetState(pb::common::StoreRegionState::TOMBSTONE);
+  const auto writes_before = mono_engine_->writes.load();
+  pb::store::TxnResolveLockRequest resolve;
+  auto* info = resolve.add_txn_infos();
+  info->set_start_ts(kStartTs);
+  info->set_commit_ts(0);
+  auto response = Call(&StoreServiceImpl::TxnResolveLock, resolve);
+  EXPECT_EQ(response.error().errcode(), pb::error::EREGION_TOMBSTONE);
+  region_->SetState(pb::common::StoreRegionState::NORMAL);
+  EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+  auto dump = Dump();
+  EXPECT_EQ(dump.lock_keys_size(), 1);
+  EXPECT_EQ(dump.data_keys_size(), 1);
+  EXPECT_EQ(dump.write_keys_size(), 0);
+}
+
+TEST_F(TxnOrphanLockBugTest, CommitReadOnlyResponsesRejectRegionChangeAfterAdmission) {
+  for (bool already_committed : {false, true}) {
+    for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+      CleanRegionCFs();
+      ResizeKeys(1);
+      pb::store::TxnCommitRequest request;
+      request.set_start_ts(kStartTs);
+      request.set_commit_ts(kCommitTs);
+      request.add_keys(keys_.front());
+      if (already_committed) {
+        ASSERT_NO_FATAL_FAILURE(Prewrite());
+        auto committed = Call(&StoreServiceImpl::TxnCommit, request);
+        ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+      }
+
+      auto response = CallReadOnlyWithRegionChange(change, mono_engine_->before_commit, [&] {
+        return Call(&StoreServiceImpl::TxnCommit, request);
+      });
+      if (already_committed) {
+        EXPECT_EQ(response.txn_result().ByteSizeLong(), 0);
+      } else {
+        EXPECT_TRUE(response.txn_result().has_txn_not_found()) << response.ShortDebugString();
+      }
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, AlreadyCommittedPrewriteRejectsRegionChangeAfterAdmission) {
+  for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+    CleanRegionCFs();
+    ResizeKeys(1);
+    pb::store::TxnPrewriteRequest request;
+    request.set_primary_lock(keys_.front());
+    request.set_start_ts(kStartTs);
+    request.set_lock_ttl(kLockTtlMs);
+    request.set_txn_size(1);
+    auto* mutation = request.add_mutations();
+    mutation->set_op(pb::store::Op::Put);
+    mutation->set_key(keys_.front());
+    mutation->set_value(std::string(512, keys_.front().back()));
+    auto prewrite = Call(&StoreServiceImpl::TxnPrewrite, request);
+    ASSERT_EQ(prewrite.error().errcode(), pb::error::OK) << prewrite.ShortDebugString();
+    pb::store::TxnCommitRequest commit;
+    commit.set_start_ts(kStartTs);
+    commit.set_commit_ts(kCommitTs);
+    commit.add_keys(keys_.front());
+    auto committed = Call(&StoreServiceImpl::TxnCommit, commit);
+    ASSERT_EQ(committed.error().errcode(), pb::error::OK) << committed.ShortDebugString();
+
+    auto replay = CallReadOnlyWithRegionChange(change, mono_engine_->before_prewrite, [&] {
+      return Call(&StoreServiceImpl::TxnPrewrite, request);
+    });
+    EXPECT_EQ(replay.txn_result_size(), 0);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, CheckTxnStatusReadOnlyResponsesRejectRegionChangeAfterAdmission) {
+  for (bool committed : {false, true}) {
+    for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+      CleanRegionCFs();
+      ResizeKeys(1);
+      if (committed) {
+        ASSERT_NO_FATAL_FAILURE(Prewrite());
+      } else {
+        pb::store::TxnPrewriteRequest prewrite;
+        prewrite.set_primary_lock(keys_.front());
+        prewrite.set_start_ts(kStartTs);
+        prewrite.set_lock_ttl(kLockTtlMs);
+        prewrite.set_txn_size(1);
+        prewrite.set_min_commit_ts(kReadTs);  // Larger than caller_start_ts, so CheckTxnStatus stays read-only.
+        auto* mutation = prewrite.add_mutations();
+        mutation->set_op(pb::store::Op::Put);
+        mutation->set_key(keys_.front());
+        mutation->set_value(std::string(512, keys_.front().back()));
+        auto result = Call(&StoreServiceImpl::TxnPrewrite, prewrite);
+        ASSERT_EQ(result.error().errcode(), pb::error::OK) << result.ShortDebugString();
+      }
+      pb::store::TxnCheckTxnStatusRequest request;
+      request.set_primary_key(keys_.front());
+      request.set_lock_ts(kStartTs);
+      request.set_caller_start_ts(kStartTs);
+      request.set_current_ts(committed ? kReadTs : kStartTs);
+      request.set_rollback_if_not_exist(false);
+      if (committed) {
+        pb::store::TxnCommitRequest commit;
+        commit.set_start_ts(kStartTs);
+        commit.set_commit_ts(kCommitTs);
+        commit.add_keys(keys_.front());
+        auto result = Call(&StoreServiceImpl::TxnCommit, commit);
+        ASSERT_EQ(result.error().errcode(), pb::error::OK) << result.ShortDebugString();
+      }
+
+      auto response = CallReadOnlyWithRegionChange(change, mono_engine_->before_check_txn_status, [&] {
+        return Call(&StoreServiceImpl::TxnCheckTxnStatus, request);
+      });
+      EXPECT_EQ(response.commit_ts(), committed ? kCommitTs : 0);
+      EXPECT_EQ(response.action(), committed ? pb::store::Action::LockNotExistDoNothing : pb::store::Action::NoAction);
+      if (!committed) EXPECT_EQ(response.lock_ttl(), kLockTtlMs);
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, CheckSecondaryLocksResponseRejectsRegionChangeAfterAdmission) {
+  for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+    CleanRegionCFs();
+    ResizeKeys(1);
+    ASSERT_NO_FATAL_FAILURE(Prewrite());
+    pb::store::TxnCheckSecondaryLocksRequest request;
+    request.set_start_ts(kStartTs);
+    request.add_keys(keys_.front());
+
+    auto response = CallReadOnlyWithRegionChange(change, mono_engine_->before_check_secondary_locks, [&] {
+      return Call(&StoreServiceImpl::TxnCheckSecondaryLocks, request);
+    });
+    ASSERT_EQ(response.locks_size(), 1);
+    EXPECT_EQ(response.locks(0).key(), keys_.front());
+    EXPECT_EQ(response.commit_ts(), 0);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, ResolveLockedResponseRejectsRegionChangeAfterAdmission) {
+  for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+    CleanRegionCFs();
+    ResizeKeys(1);
+    pb::store::TxnPessimisticLockRequest acquire;
+    acquire.set_primary_lock(keys_.front());
+    acquire.set_start_ts(kStartTs);
+    acquire.set_lock_ttl(kLockTtlMs);
+    acquire.set_for_update_ts(kStartTs + 1);
+    auto* mutation = acquire.add_mutations();
+    mutation->set_op(pb::store::Op::Lock);
+    mutation->set_key(keys_.front());
+    auto locked = Call(&StoreServiceImpl::TxnPessimisticLock, acquire);
+    ASSERT_EQ(locked.error().errcode(), pb::error::OK) << locked.ShortDebugString();
+    pb::store::TxnResolveLockRequest request;
+    request.set_start_ts(kStartTs);
+    request.set_commit_ts(kCommitTs);
+    request.add_keys(keys_.front());
+
+    auto response = CallReadOnlyWithRegionChange(change, mono_engine_->before_resolve_lock, [&] {
+      return Call(&StoreServiceImpl::TxnResolveLock, request);
+    });
+    ASSERT_TRUE(response.txn_result().has_locked()) << response.ShortDebugString();
+    EXPECT_EQ(response.txn_result().locked().lock_type(), pb::store::Op::Lock);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, ValidateOnlyResolveRejectsRegionChangeBeforeReadOnlySuccess) {
+  for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+    CleanRegionCFs();
+    ResizeKeys(2);
+    ASSERT_NO_FATAL_FAILURE(Prewrite());
+    const auto before = Dump();
+    const auto original_epoch = region_->Epoch();
+    const auto original_range = region_->Range(false);
+    const auto writes_before = mono_engine_->writes.load();
+    std::atomic<int> snapshots{0};
+    raw_engine_->before_snapshot = [&] {
+      if (++snapshots != 2) return;  // Snapshot 1 is the admitted scan; snapshot 2 is validate_only ResolveLockKeys.
+      if (change == RegionChange::kEpoch) {
+        region_->SetEpochVersionAndRange(original_epoch.version() + 1, original_range);
+      } else if (change == RegionChange::kState) {
+        region_->SetState(pb::common::StoreRegionState::TOMBSTONE);
+      }
+    };
+    const auto old_limit = FLAGS_stream_message_max_limit_size;
+    FLAGS_stream_message_max_limit_size = 1;
+    auto response = BatchResolve(kCommitTs);
+    FLAGS_stream_message_max_limit_size = old_limit;
+    raw_engine_->before_snapshot = nullptr;
+    region_->SetState(pb::common::StoreRegionState::NORMAL);
+    region_->SetEpochVersionAndRange(original_epoch.version(), original_range);
+
+    EXPECT_GE(snapshots.load(), 2);
+    const auto expected = change == RegionChange::kNone    ? pb::error::OK
+                          : change == RegionChange::kEpoch ? pb::error::EREGION_VERSION
+                                                           : pb::error::EREGION_TOMBSTONE;
+    EXPECT_EQ(response.error().errcode(), expected) << response.ShortDebugString();
+    const auto after = Dump();
+    if (change == RegionChange::kNone) {
+      EXPECT_GT(mono_engine_->writes.load(), writes_before);
+      EXPECT_EQ(after.lock_keys_size(), 0);
+      EXPECT_EQ(after.write_keys_size(), 2);
+    } else {
+      EXPECT_EQ(mono_engine_->writes.load(), writes_before);
+      EXPECT_EQ(DumpCfContent(after), DumpCfContent(before));
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, PessimisticRollbackReadOnlyResponsesRejectRegionChangeAfterAdmission) {
+  enum class Branch { kExactRollback, kNoop, kLocked };
+  for (auto branch : {Branch::kExactRollback, Branch::kNoop, Branch::kLocked}) {
+    for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+      SCOPED_TRACE(::testing::Message() << "branch=" << static_cast<int>(branch)
+                                        << " change=" << static_cast<int>(change));
+      CleanRegionCFs();
+      ResizeKeys(1);
+      if (branch == Branch::kExactRollback) {
+        pb::store::WriteInfo rollback;
+        rollback.set_start_ts(kStartTs);
+        rollback.set_op(pb::store::Op::Rollback);
+        pb::common::KeyValue kv;
+        kv.set_key(mvcc::Codec::EncodeKey(keys_.front(), kStartTs));
+        kv.set_value(rollback.SerializeAsString());
+        ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, kv).ok());
+      } else if (branch == Branch::kLocked) {
+        ASSERT_NO_FATAL_FAILURE(Prewrite());
+      }
+
+      pb::store::TxnPessimisticRollbackRequest request;
+      request.set_start_ts(kStartTs);
+      request.set_for_update_ts(kStartTs + 1);
+      request.add_keys(keys_.front());
+      auto response = CallReadOnlyWithRegionChange(change, mono_engine_->before_pessimistic_rollback, [&] {
+        return Call(&StoreServiceImpl::TxnPessimisticRollback, request);
+      });
+      if (branch == Branch::kLocked) {
+        ASSERT_EQ(response.txn_result_size(), 1) << response.ShortDebugString();
+        EXPECT_TRUE(response.txn_result(0).has_locked());
+        EXPECT_EQ(response.txn_result(0).locked().key(), keys_.front());
+      } else {
+        EXPECT_EQ(response.txn_result_size(), 0) << response.ShortDebugString();
+      }
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, BatchRollbackReadOnlyResponsesRejectRegionChangeAfterAdmission) {
+  for (bool locked_branch : {false, true}) {
+    for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+      SCOPED_TRACE(::testing::Message() << "locked_branch=" << locked_branch
+                                        << " change=" << static_cast<int>(change));
+      CleanRegionCFs();
+      ResizeKeys(1);
+      if (locked_branch) {
+        pb::store::TxnPessimisticLockRequest acquire;
+        acquire.set_primary_lock(keys_.front());
+        acquire.set_start_ts(kStartTs);
+        acquire.set_lock_ttl(kLockTtlMs);
+        acquire.set_for_update_ts(kStartTs + 1);
+        auto* mutation = acquire.add_mutations();
+        mutation->set_op(pb::store::Op::Lock);
+        mutation->set_key(keys_.front());
+        auto locked = Call(&StoreServiceImpl::TxnPessimisticLock, acquire);
+        ASSERT_EQ(locked.error().errcode(), pb::error::OK) << locked.ShortDebugString();
+      } else {
+        pb::store::WriteInfo rollback;
+        rollback.set_start_ts(kStartTs);
+        rollback.set_op(pb::store::Op::Rollback);
+        pb::common::KeyValue kv;
+        kv.set_key(mvcc::Codec::EncodeKey(keys_.front(), kStartTs));
+        kv.set_value(rollback.SerializeAsString());
+        ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnWriteCF, kv).ok());
+      }
+
+      pb::store::TxnBatchRollbackRequest request;
+      request.set_start_ts(kStartTs);
+      request.add_keys(keys_.front());
+      auto response = CallReadOnlyWithRegionChange(change, mono_engine_->before_batch_rollback, [&] {
+        return Call(&StoreServiceImpl::TxnBatchRollback, request);
+      });
+      if (locked_branch) {
+        EXPECT_TRUE(response.txn_result().has_locked()) << response.ShortDebugString();
+        EXPECT_EQ(response.txn_result().locked().key(), keys_.front());
+      } else {
+        EXPECT_EQ(response.txn_result().ByteSizeLong(), 0) << response.ShortDebugString();
+      }
+    }
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, EmptyBatchResolveRejectsRegionChangeAfterAdmission) {
+  for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+    pb::store::TxnResolveLockRequest request;
+    auto response = CallReadOnlyWithRegionChange(change, mono_engine_->before_resolve_lock, [&] {
+      return Call(&StoreServiceImpl::TxnResolveLock, request);
+    });
+    EXPECT_EQ(response.txn_result().ByteSizeLong(), 0) << response.ShortDebugString();
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, CheckNotExistsOnePcReadOnlySuccessReturnsCommitTsAndValidatesRegion) {
+  for (auto change : {RegionChange::kNone, RegionChange::kEpoch, RegionChange::kState}) {
+    CleanRegionCFs();
+    ResizeKeys(1);
+    pb::store::TxnPrewriteRequest request;
+    request.set_primary_lock(keys_.front());
+    request.set_start_ts(kStartTs);
+    request.set_lock_ttl(kLockTtlMs);
+    request.set_txn_size(1);
+    request.set_try_one_pc(true);
+    auto* mutation = request.add_mutations();
+    mutation->set_op(pb::store::Op::CheckNotExists);
+    mutation->set_key(keys_.front());
+
+    auto response = CallReadOnlyWithRegionChange(change, mono_engine_->before_prewrite, [&] {
+      return Call(&StoreServiceImpl::TxnPrewrite, request);
+    });
+    EXPECT_EQ(response.one_pc_commit_ts(), kStartTs + 1) << response.ShortDebugString();
+    EXPECT_EQ(response.txn_result_size(), 0);
+    EXPECT_EQ(response.keys_already_exist_size(), 0);
+  }
+}
+
+TEST_F(TxnOrphanLockBugTest, CheckTxnStatusWritesIgnoreRegionChangeAfterWrite) {
+  enum class WritePath { kPushMinCommitTs, kExpire, kMissing, kCommittedOrphan, kRolledBackOrphan };
+  for (auto path : {WritePath::kPushMinCommitTs, WritePath::kExpire, WritePath::kMissing,
+                    WritePath::kCommittedOrphan, WritePath::kRolledBackOrphan}) {
+    for (auto change : {RegionChange::kEpoch, RegionChange::kState}) {
+      SCOPED_TRACE(::testing::Message() << "path=" << static_cast<int>(path)
+                                        << " change=" << static_cast<int>(change));
+      CleanRegionCFs();
+      ResizeKeys(1);
+      if (path == WritePath::kPushMinCommitTs || path == WritePath::kExpire) {
+        ASSERT_NO_FATAL_FAILURE(Prewrite());
+      } else if (path == WritePath::kCommittedOrphan) {
+        ASSERT_NO_FATAL_FAILURE(CommitWithStaleLocks(keys_));
+      } else if (path == WritePath::kRolledBackOrphan) {
+        ASSERT_NO_FATAL_FAILURE(Prewrite());
+        pb::common::KeyValue stale_lock;
+        stale_lock.set_key(mvcc::Codec::EncodeKey(keys_.front(), Constant::kLockVer));
+        ASSERT_TRUE(
+            raw_engine_->Reader()->KvGet(Constant::kTxnLockCF, stale_lock.key(), *stale_lock.mutable_value()).ok());
+        pb::store::TxnBatchRollbackRequest rollback;
+        rollback.set_start_ts(kStartTs);
+        rollback.add_keys(keys_.front());
+        auto rolled_back = Call(&StoreServiceImpl::TxnBatchRollback, rollback);
+        ASSERT_EQ(rolled_back.error().errcode(), pb::error::OK) << rolled_back.ShortDebugString();
+        ASSERT_TRUE(raw_engine_->Writer()->KvPut(Constant::kTxnLockCF, stale_lock).ok());
+      }
+
+      pb::store::TxnCheckTxnStatusRequest request;
+      request.set_primary_key(keys_.front());
+      request.set_lock_ts(kStartTs);
+      request.set_caller_start_ts(kReadTs);
+      request.set_current_ts(path == WritePath::kPushMinCommitTs ? kStartTs : kReadTs);
+      request.set_rollback_if_not_exist(true);
+      auto response = CallAfterWriteWithRegionChange(change, [&] {
+        return Call(&StoreServiceImpl::TxnCheckTxnStatus, request);
+      });
+
+      auto dump = Dump();
+      if (path == WritePath::kPushMinCommitTs) {
+        EXPECT_EQ(response.action(), pb::store::Action::MinCommitTSPushed);
+        EXPECT_EQ(response.lock_ttl(), kLockTtlMs);
+        std::string value;
+        ASSERT_TRUE(raw_engine_->Reader()
+                        ->KvGet(Constant::kTxnLockCF, mvcc::Codec::EncodeKey(keys_.front(), Constant::kLockVer), value)
+                        .ok());
+        pb::store::LockInfo lock;
+        ASSERT_TRUE(lock.ParseFromString(value));
+        EXPECT_EQ(lock.min_commit_ts(), kReadTs);
+        EXPECT_EQ(dump.lock_keys_size(), 1);
+        EXPECT_EQ(dump.data_keys_size(), 1);
+        EXPECT_EQ(dump.write_keys_size(), 0);
+      } else if (path == WritePath::kCommittedOrphan) {
+        EXPECT_EQ(response.action(), pb::store::Action::LockNotExistDoNothing);
+        EXPECT_EQ(response.commit_ts(), kCommitTs);
+        EXPECT_EQ(dump.lock_keys_size(), 0);
+        EXPECT_EQ(dump.data_keys_size(), 1);
+        ASSERT_EQ(dump.write_keys_size(), 1);
+        EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Put);
+      } else {
+        EXPECT_EQ(response.action(), path == WritePath::kExpire ? pb::store::Action::TTLExpireRollback
+                                                                : pb::store::Action::LockNotExistRollback);
+        EXPECT_EQ(response.commit_ts(), 0);
+        EXPECT_EQ(dump.lock_keys_size(), 0);
+        EXPECT_EQ(dump.data_keys_size(), 0);
+        ASSERT_EQ(dump.write_keys_size(), 1);
+        EXPECT_EQ(dump.write_values(0).write_info().op(), pb::store::Op::Rollback);
+      }
+    }
+  }
 }
 
 }  // namespace dingodb

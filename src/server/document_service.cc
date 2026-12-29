@@ -1738,6 +1738,7 @@ void DoTxnPrewriteDocument(StoragePtr storage, google::protobuf::RpcController* 
 
   if (!status.ok()) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
 
     if (!is_sync) done->Run();
   }

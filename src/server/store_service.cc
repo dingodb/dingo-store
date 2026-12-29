@@ -2103,9 +2103,17 @@ void DoTxnPessimisticRollback(StoragePtr storage, google::protobuf::RpcControlle
   for (const auto& key : request->keys()) {
     keys_for_lock.push_back(key);
   }
-  LatchContext latch_ctx(region, keys_for_lock);
-  ServiceHelper::LatchesAcquire(latch_ctx, true);
-  DEFER(ServiceHelper::LatchesRelease(latch_ctx));
+  std::unique_ptr<LatchContext> latch_ctx;
+  status = ServiceHelper::AcquireLatchesWithInRegionPrimaries(region, request->context().region_epoch(), keys_for_lock,
+                                                              /*explicit_primary_key=*/"",
+                                                              /*expand_existing_locks=*/true, request->start_ts(),
+                                                              latch_ctx);
+  if (BAIDU_UNLIKELY(!status.ok())) {
+    ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
+    return;
+  }
+  DEFER(if (latch_ctx != nullptr) { ServiceHelper::LatchesRelease(*latch_ctx); });
 
   auto ctx = std::make_shared<Context>(cntl, is_sync ? nullptr : done_guard.release(), request, response);
   ctx->SetRegionId(region_id);
@@ -2120,6 +2128,7 @@ void DoTxnPessimisticRollback(StoragePtr storage, google::protobuf::RpcControlle
                                            Helper::PbRepeatedToVector(request->keys()));
   if (BAIDU_UNLIKELY(!status.ok())) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
 
     if (!is_sync) done->Run();
   }
@@ -2279,6 +2288,7 @@ void DoTxnPrewrite(StoragePtr storage, google::protobuf::RpcController* controll
                                 for_update_ts_checks, lock_extra_datas, secondaries, request->use_async_commit());
   if (BAIDU_UNLIKELY(!status.ok())) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
 
     if (!is_sync) done->Run();
   }
@@ -2400,6 +2410,7 @@ void DoTxnCommit(StoragePtr storage, google::protobuf::RpcController* controller
   status = storage->TxnCommit(ctx, region, request->start_ts(), request->commit_ts(), keys);
   if (BAIDU_UNLIKELY(!status.ok())) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
 
     if (!is_sync) done->Run();
     return;
@@ -2518,6 +2529,7 @@ void DoTxnCheckTxnStatus(StoragePtr storage, google::protobuf::RpcController* co
                                  request->current_ts(), request->force_sync_commit(), request->rollback_if_not_exist());
   if (BAIDU_UNLIKELY(!status.ok())) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
 
     if (!is_sync) done->Run();
   }
@@ -2636,6 +2648,7 @@ void DoTxnCheckSecondaryLocks(StoragePtr storage, google::protobuf::RpcControlle
   status = storage->TxnCheckSecondaryLocks(ctx, region, request->start_ts(), keys);
   if (BAIDU_UNLIKELY(!status.ok())) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
 
     if (!is_sync) done->Run();
     return;
@@ -2669,6 +2682,12 @@ static butil::Status ValidateTxnResolveLockRequest(const dingodb::pb::store::Txn
                                                    store::RegionPtr region) {
   // check if region_epoch is match
   auto status = ServiceHelper::ValidateRegionEpoch(request->context().region_epoch(), region);
+  if (!status.ok()) {
+    return status;
+  }
+
+  // txn_infos-only requests have no explicit keys to validate below, but still scan this region.
+  status = ServiceHelper::ValidateRegionState(region);
   if (!status.ok()) {
     return status;
   }
@@ -2993,6 +3012,7 @@ void DoTxnBatchRollback(StoragePtr storage, google::protobuf::RpcController* con
   status = storage->TxnBatchRollback(ctx, request->start_ts(), keys);
   if (BAIDU_UNLIKELY(!status.ok())) {
     ServiceHelper::SetError(response->mutable_error(), status.error_code(), status.error_str());
+    ServiceHelper::GetStoreRegionInfo(region, response->mutable_error());
 
     if (!is_sync) done->Run();
     return;

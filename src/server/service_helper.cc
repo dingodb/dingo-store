@@ -540,6 +540,12 @@ butil::Status ServiceHelper::AcquireLatchesWithInRegionPrimaries(store::RegionPt
     auto ctx = std::make_unique<LatchContext>(region, desired_keys);
     ServiceHelper::LatchesAcquire(*ctx, true);
 
+    status = ServiceHelper::ValidateRegionState(region);
+    if (!status.ok()) {
+      ServiceHelper::LatchesRelease(*ctx);
+      return status;
+    }
+
     status = ServiceHelper::ValidateRegionEpoch(req_epoch, region);
     if (!status.ok()) {
       ServiceHelper::LatchesRelease(*ctx);
